@@ -58,6 +58,7 @@ class EpcsaftBlockData(ProcessBlockData):
     evaluates them and sets scaling. audit() checks the current state independently.
     """
 
+    _stage_flows = False
     CONFIG = ProcessBlockData.CONFIG()
     for option in (
         "model",
@@ -135,7 +136,7 @@ class EpcsaftBlockData(ProcessBlockData):
             name, index = key
             if name not in units:
                 raise ValueError(f"Unknown {cfg.mode} output {name!r}")
-            unit = units[name]
+            unit = units[name] / u.s if self._stage_flows else units[name]
             expr = self._equilibrium.row(key) if self._equilibrium else self._property(name, index)
             if var is None:
                 column = self.generated.component(name)
@@ -143,7 +144,7 @@ class EpcsaftBlockData(ProcessBlockData):
                     column = Var(AnyIndex, dense=False, units=unit)
                     self.generated.add_component(name, column)
                 var = column[index]
-            elif not getattr(var, "is_variable_type", lambda: False)():
+            elif not self._stage_flows and not getattr(var, "is_variable_type", lambda: False)():
                 raise TypeError(f"Output {key} must bind a scalar Var or VarData")
             # Unitless external Vars represent the native magnitude; unit-bearing
             # Vars (e.g. osmotic pressure in bar) retain their declared units.
@@ -238,8 +239,9 @@ class EpcsaftBlockData(ProcessBlockData):
                     f"charge_tolerance {self.config.charge_tolerance:g}"
                 )
         for key, expr in self._expressions.items():
-            amount = value(expr)
-            self.outputs[key].set_value(amount)
+            amount = expr()
+            if self.outputs[key].is_variable_type():
+                self.outputs[key].set_value(amount)
             self._scale(key, amount)
 
     def _scale(self, key: OutputKey, amount: float) -> None:
@@ -247,7 +249,8 @@ class EpcsaftBlockData(ProcessBlockData):
         factor = iscale.get_scaling_factor(var)
         if factor is None or factor == self._auto_scaling.get(key):
             factor = 1.0 if key[0] in _LOG_OUTPUTS or amount == 0 else 1.0 / abs(amount)
-            iscale.set_scaling_factor(var, factor)
+            if var.is_variable_type():
+                iscale.set_scaling_factor(var, factor)
             self._auto_scaling[key] = factor
         else:
             self._auto_scaling.pop(key, None)
@@ -280,7 +283,11 @@ class EpcsaftBlockData(ProcessBlockData):
                 "status": "passed" if weight >= 0 and delta <= self.config.charge_tolerance else "failed",
             }
         if self._equilibrium is not None:
-            result.update(self._equilibrium.audit(self.outputs))
+            amounts = (
+                {key: flow * u.s for key, flow in self.outputs.items()}
+                if self._stage_flows else self.outputs
+            )
+            result.update(self._equilibrium.audit(amounts))
             return result
         try:
             weights = [value(w) for w in comp.weights.values()]
