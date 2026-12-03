@@ -1,15 +1,13 @@
 """S3 acceptance cases. All packet data and callbacks belong to the pinned release."""
 
-import json
 import math
-from pathlib import Path
 from typing import Any
 
 import epcsaft as engine
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
-from epcsaft import equilibrium as eq
+from engine_inputs import NACL, PACKETS, halite_declaration
 from epcsaft.eos import property_asl_record
 from epcsaft.idaes import (
     PropertyExternalFunction,
@@ -27,9 +25,7 @@ from pyomo.util.check_units import assert_units_consistent  # type: ignore[impor
 
 from epcsaft_pse import EpcsaftBlock
 
-PACKETS = Path(engine.provenance()[0]).parent / "data" / "packets"
 BRINE = "held-cameretti-sadowski-2008/3"
-NACL = ("water", "sodium-cation", "chloride-anion")
 CASES = {
     "N1": ("gross-2001-methane-ethane/3", ("methane", "ethane"), (0.3, 0.7)),
     "C1": (BRINE, NACL, (0.96, 0.02, 0.02)),
@@ -254,36 +250,6 @@ def test_water_and_osmotic_pressure_at_unit_molality() -> None:
     phi = model.reference(298.15, 1e5, solvent_fractions=[1, 0, 0]).solvent_activity(x=x).osmotic_coefficient
     assert phi == pytest.approx(0.9390505840082737, rel=1e-10)
     assert -got[0] / (2 * mw) == pytest.approx(phi, rel=1e-10)
-
-
-def halite_declaration() -> dict[str, Any]:
-    solid = json.loads((PACKETS / "nist-janaf-1998-halite/2/parameters/parameters.json").read_text())[
-        "solids"
-    ][0]
-    d = solid["dissolution"]
-    law = eq.ReactionLogPolynomial(
-        **d["coefficients"],
-        reference_temperature=d["T_ref_K"],
-        temperature_min=d["valid_K"][0],
-        temperature_max=d["valid_K"][1],
-        standard_state_id=d["source_basis"],
-    )
-    reference = eq.ReactionReference(
-        eq.ReferenceSourceBasis.CommonMolalityInfiniteDilution, d["reference_pressure_Pa"]
-    )
-    halite = eq.Solid(
-        "halite",
-        formula=solid["formula"],
-        correlation=law,
-        reference=reference,
-        molar_volume_m3_per_mol=solid["molar_volume_m3_per_mol"],
-    )
-    return {
-        "solids": (halite,),
-        "neutral_reference": eq.NeutralReference(
-            solvent="water", standard_molality_mol_per_kg=1, solute_molality_ratios=solid["formula"]
-        ),
-    }
 
 
 def test_saturation_matches_engine_generic_package() -> None:

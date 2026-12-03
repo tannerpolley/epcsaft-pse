@@ -1,0 +1,79 @@
+"""Configure cyipopt for the derivative callbacks on a coupled Pyomo model."""
+
+import os
+from inspect import Parameter, signature
+from typing import Any
+
+from epcsaft.idaes import asl_library
+from pyomo.contrib.pynumero.asl import AmplInterface  # type: ignore[import-untyped]
+from pyomo.contrib.pynumero.interfaces.external_grey_box import (  # type: ignore[import-untyped]
+    ExternalGreyBoxBlock,
+    ExternalGreyBoxModel,
+)
+from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
+from reaktoro_pse.core.util_classes.cyipopt_solver import (  # type: ignore[import-untyped]
+    get_cyipopt_watertap_solver,
+)
+
+from .block import EpcsaftBlockData
+
+
+def _supports_hessian(grey: ExternalGreyBoxModel) -> bool:
+    # Pyomo 6.10.1 checks for a callback only for terms present in the model.
+    return (
+        (not grey.n_equality_constraints() or hasattr(grey, "evaluate_hessian_equality_constraints"))
+        and (not grey.n_outputs() or hasattr(grey, "evaluate_hessian_outputs"))
+        and (not grey.has_objective() or hasattr(grey, "evaluate_hessian_objective"))
+    )
+
+
+_REAKTORO_OPTIONS = signature(get_cyipopt_watertap_solver)
+
+
+def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
+    """Select the Hessian mode from active EpcsaftBlocks, defaulting to exact without one."""
+    # Binding without applying defaults distinguishes an explicit False from omission.
+    options = _REAKTORO_OPTIONS.bind(*args, **kwargs).arguments
+    limited_memory = options.get("limited_memory")
+    orders = {
+        block.derivatives
+        for block in model.block_data_objects(active=True)
+        if isinstance(block, EpcsaftBlockData)
+    }
+    if len(orders) > 1:
+        raise ValueError('Mixed EpcsaftBlock derivatives ("exact" and "first_order") on the same model')
+    if orders:
+        order = orders.pop()
+        if order == "exact":
+            for block in model.component_data_objects(ExternalGreyBoxBlock, active=True):
+                if not _supports_hessian(block.get_external_model()):
+                    raise ValueError(
+                        f'{block.name} lacks a Hessian. Rebuild the EpcsaftBlocks with derivatives="first_order".'
+                    )
+        required = order == "first_order"
+        if limited_memory is not None and limited_memory != required:
+            raise ValueError(f'derivatives="{order}" requires limited_memory={required}')
+        limited_memory = required
+        options["limited_memory"] = required
+
+    solver = get_cyipopt_watertap_solver(**options)
+    if limited_memory is not None:
+        mode = "limited-memory" if limited_memory else "exact"
+        if solver.options.get("hessian_approximation", "exact") != mode:
+            raise ValueError(f'limited_memory={limited_memory} requires hessian_approximation="{mode}"')
+    for option, zero in (("bound_relax_factor", 0.0), ("acceptable_iter", 0)):
+        if solver.options.get(option, 0) != 0:
+            raise ValueError(f"{option} must be zero for a coupled solve")
+        solver.options[option] = zero
+    if not AmplInterface.available():
+        raise RuntimeError("Missing libpynumero_ASL. Run idaes get-extensions.")
+    # The NL writer replaces PYOMO_AMPLFUNC when writing the model. Preserve
+    # caller libraries in AMPLFUNC, which Pyomo merges back at ASL load time.
+    os.environ["AMPLFUNC"] = amplfunc_merge(os.environ, str(asl_library()))
+    return solver
+
+
+# Expose the same positional and keyword options as the installed upstream helper.
+get_coupled_cyipopt_solver.__signature__ = _REAKTORO_OPTIONS.replace(  # type: ignore[attr-defined]
+    parameters=[Parameter("model", Parameter.POSITIONAL_OR_KEYWORD), *_REAKTORO_OPTIONS.parameters.values()]
+)

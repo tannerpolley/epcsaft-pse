@@ -49,7 +49,7 @@ fetch_packet_file() {
     mv -- "$download/packet-file" "$wheel_dir/$path"
 }
 for packet in sodium-acetate-butanol-reacting-lle/1 gross-2001-methane-ethane/3 \
-    held-cameretti-sadowski-2008/3 held-2014-strategy2/1 nist-janaf-1998-halite/2; do
+    held-cameretti-sadowski-2008/3 held-2014-strategy2/1 nist-janaf-1998-halite/1 nist-janaf-1998-halite/2; do
     fetch_packet_file "$packet" packet.toml
     fetch_packet_file "$packet" parameters/parameters.json
 done

@@ -39,6 +39,7 @@ jobs:
           enable-cache: false
       - name: Install native and locked Python dependencies
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends liblapack3
           conda install --yes --override-channels -c conda-forge cyipopt reaktoro
           uv venv --python "$CONDA_PREFIX/bin/python" --system-site-packages
           uv sync --locked

@@ -53,6 +53,24 @@ Select derivatives="first_order" for a limited-memory solve. initialize() sets
 the output values and scales. update_scaling() refreshes scales after a state
 change, and audit() reports the density-root and charge checks.
 
+## Coupled cyipopt solves
+
+Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
+Import the helper from `epcsaft_pse`. It accepts the solver options of
+reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
+1e-8. It preserves positive ion bounds and disables Ipopt’s acceptable-level
+termination.
+
+Use the same derivative order for every active EpcsaftBlock. The helper selects
+exact Hessians for `derivatives="exact"` and limited-memory for
+`derivatives="first_order"`. A grey box without a Hessian requires first-order
+blocks. By default, reaktoro-pse 0.4.0 supplies an L-BFGS Hessian approximation
+that can run alongside exact Engine Hessians. Pyomo uses its standard NLP
+interface for coupled solves, without equilibrium derivative deferral.
+The helper registers the Engine
+ASL library alongside existing libraries. Install the PyNumero ASL library
+with `idaes get-extensions` if needed.
+
 ## Access
 
 Outside users should wait for the next public ePC-SAFT Engine release
