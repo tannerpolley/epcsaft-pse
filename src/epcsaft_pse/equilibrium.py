@@ -95,10 +95,13 @@ class EquilibriumRows:
 
     def problem_at_inputs(self, problem: eq.Problem) -> eq.Problem:
         vals = [value(c) for c in self.controls]
-        amounts = {
-            species: offset + sum(a * v for a, v in zip(row, vals, strict=True))
-            for species, offset, row in zip(self.ids, self.offset, self.matrix, strict=True)
-        }
+        amounts: dict[str, float] = {}
+        # Match C++ AslFeedMap::amounts sequential accumulation (avoid Python sum() compensated rounding).
+        for species, offset, row in zip(self.ids, self.offset, self.matrix, strict=True):
+            total = float(offset)
+            for a, v in zip(row, vals, strict=True):
+                total += a * v
+            amounts[species] = total
         return replace(
             problem,
             T=value(self.state[0]),

@@ -87,7 +87,11 @@ class StreamStateData(StateBlockData):
 
 
 def contactor(
-    elements: int, settings: dict[str, Any] | None = None, *, predeclare: bool = False
+    elements: int,
+    settings: dict[str, Any] | None = None,
+    *,
+    predeclare: bool = False,
+    scale: float = 1.0,
 ) -> tuple[Case, Any]:
     case = reacting()
     m = p.ConcreteModel()
@@ -116,7 +120,7 @@ def contactor(
         inlet = getattr(m.fs.unit, s + "_inlet_state")[0]
         for j, amount in case.feed.items():
             f = partition[j]
-            n = amount * (f if s == AQ else 1 - f)
+            n = scale * amount * (f if s == AQ else 1 - f)
             inlet.flow[j].fix(n)
             for state in states.values():
                 state.flow[j].set_value(n)
@@ -286,8 +290,9 @@ def stage_replay(case: Case, unit: Any) -> np.ndarray:
     return largest
 
 
-def test_e5_contactor() -> None:
-    case, m = contactor(5)
+@pytest.mark.parametrize("scale", [1.0, 0.1])
+def test_e5_contactor(scale: float) -> None:
+    case, m = contactor(5, scale=scale)
     attach(case, m)
     unit = m.fs.unit
     assert degrees_of_freedom(m) == 0
@@ -298,7 +303,7 @@ def test_e5_contactor() -> None:
     out = np.array(
         [[p.value(state.flow[j]) for j in D1] for state in (unit.aqueous[0, 5], unit.organic[0, 1])]
     )
-    inlet = np.array([case.feed[j] for j in D1])
+    inlet = np.array([scale * case.feed[j] for j in D1])
     # Five left-null-space inventories of acetic-acid and water dissociation.
     inventories = np.array(
         [
