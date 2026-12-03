@@ -11,6 +11,29 @@ PACKETS = Path(engine.provenance()[0]).parent / "data" / "packets"
 NACL = ("water", "sodium-cation", "chloride-anion")
 
 
+def mixture(packet: str, names: tuple[str, ...]) -> engine.Mixture:
+    params = engine.Parameters.from_packets(PACKETS, [(packet, names)])
+    # Constant Cp for an enthalpy interface test, with no claim to ion calorimetry.
+    form = engine.IdealPolynomial([30.0, 0.0], 300.0, 1000.0, 50.0)
+    interval = engine.IdealInterval(150, 350, True, True, engine.IdealCorrelation(form, 1e5))
+    thermo = engine.ThermochemistryRecord(1e5, [[interval] for _ in names])
+    return engine.Mixture(params, thermochemistry=thermo)
+
+
+def direct(model: engine.Mixture, T: float, P: float, x: Any) -> Any:
+    return model.pressure_actions(
+        T,
+        P,
+        x=x,
+        phase="liquid",
+        directions=[engine.PressureActionDirection(composition=[0.0] * len(x))],
+        observables=[
+            engine.PropertyObservable.TotalEnthalpy,
+            engine.PropertyObservable.LogFugacityCoefficient,
+        ],
+    )
+
+
 def halite_declaration(version: int = 2) -> dict[str, Any]:
     solid = json.loads(
         (PACKETS / f"nist-janaf-1998-halite/{version}/parameters/parameters.json").read_text()

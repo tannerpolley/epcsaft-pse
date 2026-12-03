@@ -88,6 +88,7 @@ class EpcsaftBlockData(ProcessBlockData):
         ("warm_start", False),
         ("ion_floor", 1e-20),
         ("charge_tolerance", 1e-6),
+        ("_allow_uneliminated_charge", False),
     ):
         CONFIG.declare(option, ConfigValue(default=default))
 

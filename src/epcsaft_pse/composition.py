@@ -58,10 +58,10 @@ def _flowsheet_molar_mass(expr: Any, key: str, supplied: Any) -> Any:
     return None
 
 
-def _molar_mass(expr: Any, key: str, supplied: Any, native: float) -> Any:
+def _molar_mass(expr: Any, key: str, supplied: Any, native: float, *, required: bool = False) -> Any:
     entry = _flowsheet_molar_mass(expr, key, supplied)
     if entry is None:
-        if native <= 0:
+        if required and native <= 0:
             raise ValueError(f"The Engine has no molar mass for {key}. Supply flowsheet molar_masses")
         return native
     mass = magnitude(entry, u.kg / u.mol)
@@ -112,9 +112,10 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
     keys = tuple(inverse[name] for name in names)
     charges = dict(zip(keys, model.parameters.charge_numbers, strict=True))
     ion = config.counter_ion
-    if any(charges.values()) and not charges.get(ion):
+    charged = any(charges.values())
+    if charged and not charges.get(ion) and (ion is not None or not config._allow_uneliminated_charge):
         raise ValueError("A charged model requires counter_ion naming a charged flowsheet species")
-    if not any(charges.values()) and ion is not None:
+    if not charged and ion is not None:
         raise ValueError("counter_ion requires a charged model")
 
     if config.feed_controls is not None:
@@ -138,6 +139,7 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
     if basis == "molality" and (solvent not in keys or charges[solvent]):
         raise ValueError("Molality requires a neutral solvent specified by flowsheet key")
     unit = _BASES[basis][1]
+    mass_basis = basis in ("mass_flow", "mass_concentration")
     floor = config.ion_floor
     if floor is not None and (not math.isfinite(floor) or floor <= 0):
         raise ValueError("ion_floor must be finite and positive in flowsheet variable units")
@@ -155,8 +157,10 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
         if config.basis is None and check_units_equivalent(expr, u.dimensionless):
             raise ValueError(f"Composition of {key} has no basis units")
         weight = magnitude(expr, unit)
-        if basis in ("mass_flow", "mass_concentration"):
-            weight = weight / _molar_mass(expr, key, config.molar_masses, mw)
+        if mass_basis or config.molar_masses is not None:
+            mass = _molar_mass(expr, key, config.molar_masses, mw, required=mass_basis)
+            if mass_basis:
+                weight = weight / mass
         supplied[key] = weight
         if (
             floor is not None
