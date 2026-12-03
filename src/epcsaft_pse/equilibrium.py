@@ -12,6 +12,7 @@ from pyomo.environ import value
 from .composition import Composition, elimination_coefficients, magnitude
 
 type OutputKey = tuple[str, tuple[str, str] | str | None]
+AMOUNT_RTOL = 1e-6
 EQUILIBRIUM_UNITS = {
     "phase_comp_amount": u.mol,
     "solid_amount": u.mol,
@@ -64,7 +65,7 @@ class EquilibriumRows:
             raise ValueError("Two phases require identity_component, richer in the first declared phase")
         if isinstance(identity, str):
             identity = self.keys.index(identity) if identity in self.keys else self.ids.index(identity)
-        gap = cfg.minimum_gap if cfg.minimum_gap is not None else (ulp(1.0) if len(self.phases) == 2 else 0.0)
+        self.minimum_gap = cfg.minimum_gap if cfg.minimum_gap is not None else (ulp(1.0) if len(self.phases) == 2 else 0.0)
         record = eq.asl_record(
             self.model,
             anchor,
@@ -73,7 +74,7 @@ class EquilibriumRows:
             self.matrix,
             [value(c) for c in self.controls],
             identity or 0,
-            gap,
+            self.minimum_gap,
             warm_start=cfg.warm_start,
         )
         self.args = (
@@ -94,10 +95,13 @@ class EquilibriumRows:
 
     def problem_at_inputs(self, problem: eq.Problem) -> eq.Problem:
         vals = [value(c) for c in self.controls]
-        amounts = {
-            species: offset + sum(a * v for a, v in zip(row, vals, strict=True))
-            for species, offset, row in zip(self.ids, self.offset, self.matrix, strict=True)
-        }
+        amounts: dict[str, float] = {}
+        # Match C++ AslFeedMap::amounts sequential accumulation (avoid Python sum() compensated rounding).
+        for species, offset, row in zip(self.ids, self.offset, self.matrix, strict=True):
+            total = float(offset)
+            for a, v in zip(row, vals, strict=True):
+                total += a * v
+            amounts[species] = total
         return replace(
             problem,
             T=value(self.state[0]),
@@ -152,7 +156,7 @@ class EquilibriumRows:
             differences = []
             for k, n in expected.items():
                 actual = value(magnitude(outputs[k], u.mol)) if k in outputs else value(self.row(k))
-                if not isclose(n, actual, rel_tol=1e-6):
+                if not isclose(n, actual, rel_tol=AMOUNT_RTOL):
                     differences.append(k)
             check = {
                 "status": "different" if differences else "same",
@@ -168,7 +172,7 @@ class EquilibriumRows:
 
             def matches(result: eq.EquilibriumResult) -> bool:
                 return result.success and all(
-                    isclose(n, amounts[k], rel_tol=1e-6) for k, n in self._amounts(result).items()
+                    isclose(n, amounts[k], rel_tol=AMOUNT_RTOL) for k, n in self._amounts(result).items()
                 )
 
             central = cold

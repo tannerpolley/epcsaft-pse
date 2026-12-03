@@ -100,6 +100,48 @@ record into branch reuse and requires a post-solve audit. The coupled solver
 stores this record on the block as last_audit. With another solver, call audit()
 after each solve. A failed audit preserves the solved output variables.
 
+## Isothermal MSContactor stages
+
+Use two steady-state molar streams with distinct property-package phases. Give the
+aqueous stream a feed and a pressure balance. Disable both energy balances and
+the organic pressure balance. Specify any aqueous pressure change on the
+contactor. Set the boundary feeds and initialize the material flows on interior
+and side states before attaching the adapter.
+
+```python
+from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
+
+stages = adapt_mscontactor(
+    m.fs.contactor, model=mixture, problem=problem,
+    temperature=m.fs.stage_temperature,  # scalar or indexed by (time, element)
+    counter_ion="acetate-anion", identity_component="water",
+    reaction_keys={"HAc": "hydrogen-cation", "H2O": "hydroxide-anion"},
+)
+result = get_coupled_cyipopt_solver(m).solve(m)
+audits = stages.audit()
+```
+
+Each element equilibrates one second of incoming material at its aqueous outlet
+pressure and specified temperature. The two outlets share T and P. The adapter
+sets and scales component-flow variables from native values in one sweep.
+For states that expose derived flow expressions, initialize their underlying
+state variables. The stage equations bind the flow expressions directly.
+
+The stream names default to aqueous and organic. Supply engine_phases to map
+them to different Problem phase names, and species to map flowsheet components
+to Engine IDs. Each common species has an imposed organic outlet. Name an
+aqueous key for each all-shared reaction. For a reaction producing an organic-only
+species, its first such product is the default key. With disjoint component
+lists, IDAES needs heterogeneous_reactions at construction. Pass
+mscontactor_reactions(problem, phases=phase_names, species=species), where
+phase_names maps Engine phases to property-package phases. IDAES retains its
+generation variables in that construction. Direct attachment to a contactor
+with common components substitutes those generation terms into its balances.
+
+The audit returns the native charge, cold-solve and stability checks per
+element, plus actual and callback mol/s for each balance-determined outlet.
+A disagreement identifies the affected phase and component.
+
 ## Coupled cyipopt solves
 
 Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
