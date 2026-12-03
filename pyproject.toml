@@ -30,4 +30,4 @@ epcsaft = { path = "build/engine-wheels/main-a30fb90db7e4000efd99affc01570f87871
 prommis = { git = "https://github.com/prommis/prommis.git", rev = "68c88dba2b03b39357995b5c53d04337be66a6bd" }
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src/epcsaft_pse/examples/tests"]
