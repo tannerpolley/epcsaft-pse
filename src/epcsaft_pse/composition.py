@@ -13,6 +13,7 @@ from pyomo.environ import value
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
 _BASES = {
+    "amount": ("mol", u.mol),
     "molar_flow": ("mol/s", u.mol / u.s),
     "mass_flow": ("kg/s", u.kg / u.s),
     "molar_concentration": ("mol/m³", u.mol / u.m**3),
@@ -76,6 +77,13 @@ def _molar_mass(expr: Any, key: str, supplied: Any, native: float) -> Any:
     return mass
 
 
+def elimination_coefficients(charges: dict[str, int], ion: str | None) -> dict[str, float]:
+    """Coefficients of the dependent counter-ion in either native input map."""
+    if ion is None:
+        return {}
+    return {k: -z / charges[ion] for k, z in charges.items() if z and k != ion}
+
+
 @dataclass
 class Composition:
     keys: tuple[str, ...]  # flowsheet keys in Engine order
@@ -108,6 +116,12 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
         raise ValueError("A charged model requires counter_ion naming a charged flowsheet species")
     if not any(charges.values()) and ion is not None:
         raise ValueError("counter_ion requires a charged model")
+
+    if config.feed_controls is not None:
+        if (config.mode != "equilibrium" or config.feed_matrix is None or ion is not None
+                or config.composition is not None):
+            raise ValueError("feed_controls requires a neutral equilibrium feed_matrix in place of composition")
+        return Composition(keys, {}, {}, charges, ion), []
 
     source = config.composition
     prefix = tuple(config.index or ())
@@ -153,5 +167,5 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
             floor_variables.append(expr)
     weights = dict(supplied)
     if ion is not None:
-        weights[ion] = -sum(z * supplied[k] for k, z in charges.items() if z and k != ion) / charges[ion]
+        weights[ion] = sum(a * supplied[k] for k, a in elimination_coefficients(charges, ion).items())
     return Composition(keys, supplied, weights, charges, ion), floor_variables

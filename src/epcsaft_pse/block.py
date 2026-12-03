@@ -1,4 +1,4 @@
-"""IDAES property declarations driven by the installed Engine ASL adapter."""
+"""IDAES property and equilibrium declarations driven by the installed Engine ASL adapter."""
 
 import logging
 import math
@@ -30,6 +30,7 @@ from pyomo.environ import (
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
 from .composition import magnitude, map_composition
+from .equilibrium import EQUILIBRIUM_UNITS, EquilibriumRows, OutputKey
 
 if TYPE_CHECKING:
 
@@ -51,11 +52,10 @@ _LOG_OUTPUTS = {"ln_fugacity_coefficient", "ln_water_activity", "saturation_inde
 
 @declare_process_block_class("EpcsaftBlock")
 class EpcsaftBlockData(ProcessBlockData):
-    """Map a flowsheet state to native homogeneous pressure properties.
+    """Map a flowsheet state to native property or equilibrium callbacks.
 
     Read bound or generated variables from outputs[name, index]. initialize()
-    evaluates them and sets scaling. audit() retains the native endpoint and
-    the independent charge-balance verdict at the current flowsheet state.
+    evaluates them and sets scaling. audit() checks the current state independently.
     """
 
     CONFIG = ProcessBlockData.CONFIG()
@@ -70,6 +70,13 @@ class EpcsaftBlockData(ProcessBlockData):
         "molar_masses",
         "outputs",
         "neutral_reference",
+        "problem",
+        "continuation",
+        "feed_offset",
+        "feed_matrix",
+        "feed_controls",
+        "identity_component",
+        "minimum_gap",
     ):
         CONFIG.declare(option, ConfigValue())
     for option, default in (
@@ -78,6 +85,7 @@ class EpcsaftBlockData(ProcessBlockData):
         ("derivatives", "exact"),
         ("index", ()),
         ("solids", ()),
+        ("warm_start", False),
         ("ion_floor", 1e-20),
         ("charge_tolerance", 1e-6),
     ):
@@ -90,10 +98,10 @@ class EpcsaftBlockData(ProcessBlockData):
     def build(self) -> None:
         super().build()
         cfg = self.config
-        if cfg.mode == "equilibrium":
-            raise NotImplementedError("Equilibrium mode is planned for S6a")
-        if cfg.mode != "property":
+        if cfg.mode not in ("property", "equilibrium"):
             raise ValueError(f"Unknown EpcsaftBlock mode {cfg.mode!r}")
+        if cfg.warm_start and cfg.mode != "equilibrium":
+            raise ValueError("warm_start requires equilibrium mode")
         self._derivatives = cfg.derivatives
         if self.derivatives not in ("exact", "first_order"):
             raise ValueError("derivatives must be exact or first_order")
@@ -101,43 +109,33 @@ class EpcsaftBlockData(ProcessBlockData):
             raise TypeError("model must be an epcsaft.Mixture")
         if cfg.state is None or set(cfg.state) != {"temperature", "pressure"}:
             raise ValueError("state must specify temperature and pressure")
-        if cfg.composition is None or cfg.outputs is None:
+        if (cfg.composition is None and cfg.feed_controls is None) or cfg.outputs is None:
             raise ValueError("Specify composition and an outputs mapping")
         if not math.isfinite(cfg.charge_tolerance) or cfg.charge_tolerance < 0:
             raise ValueError("charge_tolerance must be finite and nonnegative")
 
         self._state = (magnitude(cfg.state["temperature"], u.K), magnitude(cfg.state["pressure"], u.Pa))
         self._composition, floor_variables = map_composition(cfg.model, cfg)
-        # The Engine configuration owns phase admission and the serialization of
-        # thermochemistry, solid laws and their source-basis neutral reference.
-        package = property_configuration(
-            cfg.model,
-            phases=(cfg.phase,),
-            solids=cfg.solids,
-            neutral_reference=cfg.neutral_reference,
-            state_bounds={},
-            temperature_ref=298.15,
-            pressure_ref=1e5,
-        )
-        options = package["phases"][cfg.phase]["equation_of_state_options"]
-        self._record = options["record"]
-        symbol = "epcsaft_pressure_property" + ("_first_order" if self.derivatives == "first_order" else "")
-        self.pressure_property = PropertyExternalFunction(library=options["library"], function=symbol)
-        self._solid_indices = {s.name: i for i, s in enumerate(cfg.solids)}
-        if len(self._solid_indices) != len(cfg.solids):
-            raise ValueError("Solid names must be unique")
+        self._equilibrium = None
+        if cfg.mode == "equilibrium":
+            self._equilibrium = EquilibriumRows(self, self._composition, self._state)
+            units = EQUILIBRIUM_UNITS
+        else:
+            self._configure_property()
+            units = _OUTPUT_UNITS
 
-        self.outputs: dict[tuple[str, str | None], Any] = {}
-        self._expressions: dict[tuple[str, str | None], Any] = {}
-        self._auto_scaling: dict[tuple[str, str | None], float] = {}
+        self.outputs: dict[OutputKey, Any] = {}
+        self._expressions: dict[OutputKey, Any] = {}
+        self._auto_scaling: dict[OutputKey, float] = {}
+        self._auto_row_scaling: dict[OutputKey, float] = {}
         self.generated = Block()
         self.output_constraints = Constraint(AnyIndex)
         for key, var in cfg.outputs.items():
             name, index = key
-            if name not in _OUTPUT_UNITS:
-                raise ValueError(f"Unknown property output {name!r}")
-            unit = _OUTPUT_UNITS[name]
-            expr = self._property(name, index)
+            if name not in units:
+                raise ValueError(f"Unknown {cfg.mode} output {name!r}")
+            unit = units[name]
+            expr = self._equilibrium.row(key) if self._equilibrium else self._property(name, index)
             if var is None:
                 column = self.generated.component(name)
                 if column is None:
@@ -158,6 +156,27 @@ class EpcsaftBlockData(ProcessBlockData):
         for var in floor_variables:
             var.setlb(cfg.ion_floor)
             logging.getLogger(__name__).info("Set lower bound on %s to %g", var.name, cfg.ion_floor)
+
+    def _configure_property(self) -> None:
+        cfg = self.config
+        # The Engine configuration owns phase admission and the serialization of
+        # thermochemistry, solid laws and their source-basis neutral reference.
+        package = property_configuration(
+            cfg.model,
+            phases=(cfg.phase,),
+            solids=cfg.solids,
+            neutral_reference=cfg.neutral_reference,
+            state_bounds={},
+            temperature_ref=298.15,
+            pressure_ref=1e5,
+        )
+        options = package["phases"][cfg.phase]["equation_of_state_options"]
+        self._record = options["record"]
+        symbol = "epcsaft_pressure_property" + ("_first_order" if self.derivatives == "first_order" else "")
+        self.pressure_property = PropertyExternalFunction(library=options["library"], function=symbol)
+        self._solid_indices = {s.name: i for i, s in enumerate(cfg.solids)}
+        if len(self._solid_indices) != len(cfg.solids):
+            raise ValueError("Solid names must be unique")
 
     def _row(self, row: int, weights: tuple[Any, ...]) -> Any:
         return self.pressure_property(
@@ -222,7 +241,7 @@ class EpcsaftBlockData(ProcessBlockData):
             self.outputs[key].set_value(amount)
             self._scale(key, amount)
 
-    def _scale(self, key: tuple[str, str | None], amount: float) -> None:
+    def _scale(self, key: OutputKey, amount: float) -> None:
         var = self.outputs[key]
         factor = iscale.get_scaling_factor(var)
         if factor is None or factor == self._auto_scaling.get(key):
@@ -231,7 +250,13 @@ class EpcsaftBlockData(ProcessBlockData):
             self._auto_scaling[key] = factor
         else:
             self._auto_scaling.pop(key, None)
-        iscale.set_scaling_factor(self.output_constraints[key], factor)
+        row = self.output_constraints[key]
+        row_factor = iscale.get_scaling_factor(row)
+        if row_factor is None or row_factor == self._auto_row_scaling.get(key):
+            iscale.set_scaling_factor(row, factor)
+            self._auto_row_scaling[key] = factor
+        else:
+            self._auto_row_scaling.pop(key, None)
 
     def update_scaling(self) -> None:
         """Refresh the scales at the current state, preserving caller-supplied factors."""
@@ -253,6 +278,9 @@ class EpcsaftBlockData(ProcessBlockData):
                 "eliminated_weight": weight,
                 "status": "passed" if weight >= 0 and delta <= self.config.charge_tolerance else "failed",
             }
+        if self._equilibrium is not None:
+            result.update(self._equilibrium.audit(self.outputs))
+            return result
         try:
             weights = [value(w) for w in comp.weights.values()]
             total = sum(weights)

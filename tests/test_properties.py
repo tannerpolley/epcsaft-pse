@@ -377,7 +377,7 @@ def test_asl_jacobian_and_hessian(case_id: str, key: tuple[str, str | None]) -> 
 @pytest.mark.parametrize(
     "change, error, message",
     [
-        ({"mode": "equilibrium"}, NotImplementedError, "S6a"),
+        ({"mode": "equilibrium"}, TypeError, "problem"),
         ({"mode": "grey_box"}, ValueError, "mode"),
         ({"derivatives": "approximate"}, ValueError, "derivatives"),
         ({"counter_ion": None}, ValueError, "counter_ion"),

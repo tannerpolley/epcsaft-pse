@@ -45,11 +45,8 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
                         f"{data.name} is still active under a deactivated parent block; "
                         f"Pyomo includes it in coupled grey-box solves. Deactivate {data.name} directly."
                     )
-    orders = {
-        block.derivatives
-        for block in model.block_data_objects(active=True)
-        if isinstance(block, EpcsaftBlockData)
-    }
+    blocks = [block for block in model.block_data_objects(active=True) if isinstance(block, EpcsaftBlockData)]
+    orders = {block.derivatives for block in blocks}
     if len(orders) > 1:
         raise ValueError('Mixed EpcsaftBlock derivatives ("exact" and "first_order") on the same model')
     if orders:
@@ -80,6 +77,17 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
     # The NL writer replaces PYOMO_AMPLFUNC when writing the model. Preserve
     # caller libraries in AMPLFUNC, which Pyomo merges back at ASL load time.
     os.environ["AMPLFUNC"] = amplfunc_merge(os.environ, str(asl_library()))
+    if any(block.config.warm_start for block in blocks):
+        solve = solver.solve
+
+        def solve_and_audit(blk: Any, *args: Any, **kwargs: Any) -> Any:
+            result = solve(blk, *args, **kwargs)
+            for b in blk.block_data_objects(active=True):
+                if isinstance(b, EpcsaftBlockData) and b.config.warm_start:
+                    b.last_audit = b.audit()
+            return result
+
+        solver.solve = solve_and_audit
     return solver
 
 

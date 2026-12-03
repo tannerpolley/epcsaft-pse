@@ -46,10 +46,13 @@ fetch_packet_file() {
     mkdir -p -- "$(dirname -- "$wheel_dir/$path")"
     curl --fail --silent --show-error --location \
         "https://raw.githubusercontent.com/tannerpolley/epcsaft/$commit/$path" --output "$download/packet-file"
-    mv -- "$download/packet-file" "$wheel_dir/$path"
+    if ! cmp --silent -- "$download/packet-file" "$wheel_dir/$path"; then
+        mv -- "$download/packet-file" "$wheel_dir/$path"
+    fi
 }
 for packet in sodium-acetate-butanol-reacting-lle/1 gross-2001-methane-ethane/3 \
-    held-cameretti-sadowski-2008/3 held-2014-strategy2/1 nist-janaf-1998-halite/1 nist-janaf-1998-halite/2; do
+    held-cameretti-sadowski-2008/3 held-2014-strategy2/1 held-2014-strategy2/2 \
+    nist-janaf-1998-halite/1 nist-janaf-1998-halite/2 khudaida-2026-figure-2-electrolyte-lle/7; do
     fetch_packet_file "$packet" packet.toml
     fetch_packet_file "$packet" parameters/parameters.json
 done

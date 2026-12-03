@@ -53,6 +53,53 @@ Select derivatives="first_order" for a limited-memory solve. initialize() sets
 the output values and scales. update_scaling() refreshes scales after a state
 change, and audit() reports the density-root and charge checks.
 
+## Declared phase equilibrium
+
+Use an Engine equilibrium Problem to declare the phase names, species supports,
+reactions and solid laws. This example binds the precipitated halite amount to
+a flowsheet variable and creates a dissolved sodium amount in mol.
+
+```python
+m.crystal = EpcsaftBlock(
+    mode="equilibrium", model=mixture, problem=halite_problem,
+    state={"temperature": m.T, "pressure": m.P},
+    composition=m.feed_mol, counter_ion="chloride-anion",
+    outputs={("solid_amount", "halite"): m.precipitate,
+             ("phase_comp_amount", ("brine", "sodium-cation")): None},
+)
+m.crystal.initialize()
+record = m.crystal.audit()
+```
+
+State and feed values at construction anchor the native record. Amounts can use
+mol directly or the composition bases above. Each numeric mole weight becomes
+mol on the selected basis (for example one second of a mol/s stream or one kg
+of solvent for molality). Output keys use the declared phase and flowsheet
+species names. Request ("system_enthalpy", None) for J when all required
+caloric records are available. Bound output variables retain their own units.
+
+For two fluid phases, set identity_component to the species richer in the first
+phase. Supply minimum_gap for a required mole-fraction separation (the default
+is one machine epsilon). Pass an Engine Continuation to set continuation controls.
+The Engine evaluates the declared supports and reports its cause if phases
+merge or a declared solid disappears. For solid onset use the property-mode
+saturation_index.
+
+A charged model derives the counter-ion feed from the independent species
+totals. A neutral model uses all species totals or an explicit feed_offset
+and feed_matrix, in Engine species order. For rectangular dosing maps, pass
+feed_controls in matrix-column order in place of composition. Each column
+is mol per declared control unit and the offset is mol.
+
+The cold audit compares all phase and solid amounts at relative tolerance
+1e-6, including trace amounts. A structural zero compares exactly. Bound
+amounts are read from the flowsheet. The stability record reports a native
+descent witness, a finite search without a witness, or the reason for refusal.
+Warm starts default to false. Setting warm_start=True opts a reactive two-liquid
+record into branch reuse and requires a post-solve audit. The coupled solver
+stores this record on the block as last_audit. With another solver, call audit()
+after each solve. A failed audit preserves the solved output variables.
+
 ## Coupled cyipopt solves
 
 Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
@@ -103,7 +150,7 @@ checksum, compares GitHub's asset digest, verifies the tag target and checks
 the release manifest against [engine-pin.json](engine-pin.json). It keeps the
 verified wheel under `build/engine-wheels/` because the installed Engine
 hashes its local wheel file to report provenance. The script fetches the
-sodium acetate/water/1-butanol, methane/ethane, aqueous electrolyte and halite
+sodium acetate/water/1-butanol, water/isobutanol, methane/ethane, aqueous electrolyte and halite
 test packets from the public Engine source at the same commit. These packets
 ship separately from the wheel.
 
