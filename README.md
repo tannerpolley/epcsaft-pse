@@ -121,8 +121,9 @@ with `idaes get-extensions` if needed.
 ## Runnable examples
 
 Each module exposes a `main()` and runs directly with `python -m` in the
-configured environment. Run `pytest --fail-on-skip --pyargs epcsaft_pse` to
-check the installed templates. The MCAS and crystallizer solves below use
+configured environment. Run `pytest --pyargs epcsaft_pse` to check the
+installed templates (add `--fail-on-skip` when running from the repository
+root). The MCAS and crystallizer solves below use
 exact derivatives, `tol=1e-12` and `constr_viol_tol=1e-12`. Their tests require
 optimal termination, native replay of every bound output, and species and
 outlet charge closure to relative tolerance 1e-10. Saturation indices use
@@ -169,7 +170,12 @@ amounts. The Engine excludes solid-bearing states from its stability search.
 
 Energy closure is demonstrated separately for **halite only**. A homogeneous
 inlet containing 7 mol NaCl in 1 kg water precipitates 0.38734 mol halite
-isothermally and releases 1.9812 kJ. Both enthalpies use the same NIST–JANAF
+isothermally with a computed enthalpy change of −1.9812 kJ (heat release).
+This duty checks enthalpy-basis consistency and coupling only and is **not** a
+validated heat of crystallization: `held-2014-strategy2/2` covers 298.15 K
+only (with fixed water permittivity 78.09 and no validated temperature
+derivatives) and the batch (7 to 6.613 mol/kg) exceeds its 4.5 mol/kg
+single-salt domain. Both enthalpies use the same NIST–JANAF
 halite v1 record, Clarke–Glew dissolution law and Engine ideal-water reference.
 Water inventory and temperature are equal across the batch, so the ideal-water
 enthalpy cancels in the duty. The inlet is held all liquid for its enthalpy

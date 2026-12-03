@@ -168,7 +168,8 @@ if __name__ == "__main__":
         )
     energy_residual = fsum((m.inlet_enthalpy(), m.heat(), -m.halite.outputs[H]()))
     print(
-        f"Halite-only isothermal heat input {m.heat():.3f} J per kg water, "
+        f"Halite-only isothermal heat input {m.heat():.3f} J per kg water "
+        f"(unvalidated: 298.15 K-only parameters, >4.5 mol/kg), "
         f"inlet + heat - outlet {energy_residual:.2g} J"
     )
     if result.termination != "optimal":
