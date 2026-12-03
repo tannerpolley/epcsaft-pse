@@ -10,6 +10,8 @@ from engine_inputs import NACL, PACKETS, halite_declaration
 from epcsaft import equilibrium as eq
 from epcsaft import regression
 
+from epcsaft_pse.examples._salt_inputs import mixed_salt_declaration
+
 WATER, NA, CL = NACL
 K = "potassium-cation"
 D1 = (
@@ -74,39 +76,9 @@ def salts(multiple: bool) -> Case:
         NA: 8.0 if multiple else 10.0,
         CL: 12.0 if multiple else 10.0,
     }
-    declaration = halite_declaration(version=1)
+    declaration = mixed_salt_declaration() if multiple else halite_declaration(version=1)
     if multiple:
         feed[K] = 4.0
-        # PHREEQC pitzer.dat (phreeqpython 1.6.2), PHASES/Sylvite, log10 K and Vm (cm³/mol).
-        ln10 = math.log(10)
-        law = eq.ReactionLogPolynomial(
-            -50.571 * ln10,
-            1.3135e4 * ln10,
-            0,
-            9.8815e-2 * ln10,
-            T,
-            273.15,
-            473.15,
-            "molality-infinite-dilution",
-            e=-1.3754e6 * ln10,
-            f=-7.393e-5 * ln10,
-        )
-        declaration["solids"] += (
-            eq.Solid(
-                "sylvite",
-                formula={K: 1, CL: 1},
-                correlation=law,
-                reference=eq.ReactionReference(
-                    eq.ReferenceSourceBasis.CommonMolalityInfiniteDilution, 101325
-                ),
-                molar_volume_m3_per_mol=37.5e-6,
-            ),
-        )
-        declaration["neutral_reference"] = eq.NeutralReference(
-            solvent=WATER,
-            standard_molality_mol_per_kg=1,
-            solute_molality_ratios={NA: 1, K: 1, CL: 2},
-        )
     problem = eq.Problem(
         T=T,
         P=101325,

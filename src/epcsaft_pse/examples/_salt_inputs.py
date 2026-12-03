@@ -1,0 +1,95 @@
+"""Source declarations for aqueous NaCl/KCl examples on the pinned Engine packets."""
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import epcsaft as engine
+from epcsaft import equilibrium as eq
+from epcsaft.eos import solid_calorics
+
+PACKETS = Path(engine.provenance()[0]).parent / "data" / "packets"
+WATER, NA, K, CL = "water", "sodium-cation", "potassium-cation", "chloride-anion"
+NACL = (WATER, NA, CL)
+
+
+def halite_declaration(version: int = 2, *, calorics: bool = False) -> dict[str, Any]:
+    solid = json.loads(
+        (PACKETS / f"nist-janaf-1998-halite/{version}/parameters/parameters.json").read_text()
+    )["solids"][0]
+    d = solid["dissolution"]
+    if version == 1:
+        # Engine F3 uses the Table 34 Gibbs energy and its constant-Cp law.
+        gas_constant = engine.GAS_CONSTANT_J_PER_MOL_K
+        t_ref = d["T_ref_K"]
+        ln_k_ref = -d["delta_G_J_per_mol"] / (gas_constant * t_ref)
+        b = -(d["delta_H_J_per_mol"] - t_ref * d["delta_Cp_J_per_mol_K"]) / gas_constant
+        coefficients = {
+            "a": ln_k_ref - b / t_ref,
+            "b": b,
+            "c": d["delta_Cp_J_per_mol_K"] / gas_constant,
+            "d": 0,
+        }
+    else:
+        coefficients = d["coefficients"]
+    law = eq.ReactionLogPolynomial(
+        **coefficients,
+        reference_temperature=d["T_ref_K"],
+        temperature_min=d["valid_K"][0],
+        temperature_max=d["valid_K"][1],
+        standard_state_id=d["source_basis"],
+    )
+    reference = eq.ReactionReference(
+        eq.ReferenceSourceBasis.CommonMolalityInfiniteDilution,
+        d["reference_pressure_Pa"],
+    )
+    halite = eq.Solid(
+        solid["solid_id"],
+        formula=solid["formula"],
+        calorics=solid_calorics(solid["intervals"], solid["standard_pressure_Pa"]) if calorics else (),
+        correlation=law,
+        reference=reference,
+        molar_volume_m3_per_mol=solid["molar_volume_m3_per_mol"],
+    )
+    return {
+        "solids": (halite,),
+        "neutral_reference": eq.NeutralReference(
+            solvent="water",
+            standard_molality_mol_per_kg=1,
+            solute_molality_ratios=solid["formula"],
+        ),
+    }
+
+
+def mixed_salt_declaration() -> dict[str, Any]:
+    declaration = halite_declaration(version=1)
+    # PHREEQC pitzer.dat (phreeqpython 1.6.2), PHASES/Sylvite, log10 K and Vm (cm³/mol).
+    ln10 = math.log(10)
+    law = eq.ReactionLogPolynomial(
+        -50.571 * ln10,
+        1.3135e4 * ln10,
+        0,
+        9.8815e-2 * ln10,
+        298.15,
+        273.15,
+        473.15,
+        "molality-infinite-dilution",
+        e=-1.3754e6 * ln10,
+        f=-7.393e-5 * ln10,
+    )
+    declaration["solids"] += (
+        eq.Solid(
+            "sylvite",
+            formula={K: 1, CL: 1},
+            correlation=law,
+            reference=eq.ReactionReference(eq.ReferenceSourceBasis.CommonMolalityInfiniteDilution, 101325),
+            molar_volume_m3_per_mol=37.5e-6,
+        ),
+    )
+    declaration["neutral_reference"] = eq.NeutralReference(
+        solvent=WATER,
+        standard_molality_mol_per_kg=1,
+        solute_molality_ratios={NA: 1, K: 1, CL: 2},
+    )
+    return declaration

@@ -118,7 +118,65 @@ The helper registers the Engine
 ASL library alongside existing libraries. Install the PyNumero ASL library
 with `idaes get-extensions` if needed.
 
-## Hybrid brine concentration example
+## Runnable examples
+
+Each module exposes a `main()` and runs directly with `python -m` in the
+configured environment. Run `pytest --fail-on-skip --pyargs epcsaft_pse` to
+check the installed templates. The MCAS and crystallizer solves below use
+exact derivatives, `tol=1e-12` and `constr_viol_tol=1e-12`. Their tests require
+optimal termination, native replay of every bound output, and species and
+outlet charge closure to relative tolerance 1e-10. Saturation indices use
+an absolute replay tolerance of 1e-10 in natural-log units.
+
+### High-salinity MCAS brine (S8a)
+
+Run `python -m epcsaft_pse.examples.mcas_brine`. Starting with 1 kg/s of water
+and 3 mol/s of NaCl at 298.15 K and 1 bar, the flowsheet withdraws 25% of the
+water and retains the salt. Species balances are scaled by inlet flow.
+`adapt_mcas` binds the MCAS concentrate to a property-mode block using Held,
+Cameretti and Sadowski (2008), packet v3. At 4 mol/kg the osmotic pressure is
+230.68 bar, water activity is 0.84523, and molar density is 57,712 mol/m³.
+Enthalpy requires an additional thermochemistry record.
+
+Against Hamer and Wu (1972), Table 16, the same mixture gives a 2.58% mean
+absolute relative deviation in the **molality-scale mean ionic activity
+coefficient** over all 21 NaCl rows from 0.001 through 2 mol/kg, within the
+10% screen. The module prints every signed deviation from 2.5 through 6 mol/kg
+without an accuracy gate. The largest is +5.64% at 4.5 mol/kg.
+
+### NaCl–KCl–water crystallizer (S8b)
+
+Run `python -m epcsaft_pse.examples.crystallizer`. At 298.15 K and 101,325 Pa,
+dose NaCl and KCl in a 2:1 mole ratio into 1 kg water. An equilibrium block
+with halite and sylvite declared present solves for the dose that yields 2 mol
+sylvite. It takes 7.71172 mol NaCl and 3.85586 mol KCl, yielding 2.08529 mol
+halite. Along the same dosing line, the flowsheet separately sets sylvite's
+property-mode `saturation_index` (the `solid_saturation` equation) to zero.
+This predicts onset at 2.27562 mol KCl, where halite remains undersaturated
+(ln(IAP/K) = −0.43439). The block scales amount rows by initialized values
+and uses unit scale for saturation indices.
+
+| Invariant, mol/kg water | Held 2014 strategy 2 v2 | Lovera 2019 Table 3 | Deviation | PHREEQC pitzer.dat | Deviation |
+|---|---:|---:|---:|---:|---:|
+| NaCl | 5.62643 | 5.105 | +10.21% | 5.1065 | +10.18% |
+| KCl | 1.85586 | 2.183 | −14.99% | 2.0902 | −11.21% |
+
+Both salts miss the 10% Lovera screen. The single-salt packet was assessed
+through 4.5 mol/kg at 1 bar. Its mixed-salt parameter bias limits this
+example to checking numerical coupling and conservation. The mixed-salt
+solubilities remain unvalidated. The cold audit checks the declared solid
+amounts. The Engine excludes solid-bearing states from its stability search.
+
+Energy closure is demonstrated separately for **halite only**. A homogeneous
+inlet containing 7 mol NaCl in 1 kg water precipitates 0.38734 mol halite
+isothermally and releases 1.9812 kJ. Both enthalpies use the same NIST–JANAF
+halite v1 record, Clarke–Glew dissolution law and Engine ideal-water reference.
+Water inventory and temperature are equal across the batch, so the ideal-water
+enthalpy cancels in the duty. The inlet is held all liquid for its enthalpy
+calculation. The sylvite
+declaration provides its dissolution law and molar volume only.
+
+### Hybrid brine concentration (S8d)
 
 Run `python -m epcsaft_pse.examples.hybrid_brine` in the configured environment.
 At 298.15 K and 1 bar the example optimizes water recovery and HCl dose subject

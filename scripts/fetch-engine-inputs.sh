@@ -41,8 +41,8 @@ for asset in "$wheel" "$wheel.sha256" release.json; do
 done
 
 # Source packets ship separately from the wheel, at the same pinned commit.
-fetch_packet_file() {
-    local path="data/packets/$1/$2"
+fetch_source_file() {
+    local path="$1"
     mkdir -p -- "$(dirname -- "$wheel_dir/$path")"
     curl --fail --silent --show-error --location \
         "https://raw.githubusercontent.com/tannerpolley/epcsaft/$commit/$path" --output "$download/packet-file"
@@ -50,6 +50,7 @@ fetch_packet_file() {
         mv -- "$download/packet-file" "$wheel_dir/$path"
     fi
 }
+fetch_packet_file() { fetch_source_file "data/packets/$1/$2"; }
 for packet in sodium-acetate-butanol-reacting-lle/1 gross-2001-methane-ethane/3 \
     held-cameretti-sadowski-2008/3 held-2014-strategy2/1 held-2014-strategy2/2 \
     nist-janaf-1998-halite/1 nist-janaf-1998-halite/2 khudaida-2026-figure-2-electrolyte-lle/7; do
@@ -59,3 +60,8 @@ done
 for file in parameters/reactions.json provenance/source-origin.toml; do
     fetch_packet_file sodium-acetate-butanol-reacting-lle/1 "$file"
 done
+for file in packet.toml observations/hamer-wu-1972-aqueous-alkali-halides.csv sources/hamer-wu-1972-aqueous-alkali-halides.yaml; do
+    fetch_packet_file hamer-wu-1972-aqueous-alkali-halides/1 "$file"
+done
+# Water ideal-gas reference used by the Engine's halite enthalpy case.
+fetch_source_file engine/data/reference/mea-zero-inventory/ideal-calorics.json
