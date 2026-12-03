@@ -35,6 +35,16 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
     # Binding without applying defaults distinguishes an explicit False from omission.
     options = _REAKTORO_OPTIONS.bind(*args, **kwargs).arguments
     limited_memory = options.get("limited_memory")
+    active_grey_boxes = list(model.component_data_objects(ExternalGreyBoxBlock, active=True))
+    if active_grey_boxes:
+        active_ids = {id(block) for block in active_grey_boxes}
+        for container in model.component_objects(ExternalGreyBoxBlock, descend_into=True):
+            for data in container.values():
+                if data.active and id(data) not in active_ids:
+                    raise ValueError(
+                        f"{data.name} is still active under a deactivated parent block; "
+                        f"Pyomo includes it in coupled grey-box solves. Deactivate {data.name} directly."
+                    )
     orders = {
         block.derivatives
         for block in model.block_data_objects(active=True)
@@ -45,7 +55,7 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
     if orders:
         order = orders.pop()
         if order == "exact":
-            for block in model.component_data_objects(ExternalGreyBoxBlock, active=True):
+            for block in active_grey_boxes:
                 if not _supports_hessian(block.get_external_model()):
                     raise ValueError(
                         f'{block.name} lacks a Hessian. Rebuild the EpcsaftBlocks with derivatives="first_order".'

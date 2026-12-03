@@ -180,6 +180,26 @@ def test_mixed_and_inactive_blocks() -> None:
     m.grey[1].deactivate()
     assert get_coupled_cyipopt_solver(m).options.get("hessian_approximation", "exact") == "exact"
 
+    # Pyomo's PyomoNLPWithGreyBoxBlocks still loads grey-box data whose own
+    # active flag stays True under a deactivated parent Block.
+    m.inactive_parent = p.Block()
+    m.inactive_parent.stray = ExternalGreyBoxBlock()
+    m.inactive_parent.stray.set_external_model(Square())
+    m.inactive_parent.deactivate()
+    with pytest.raises(ValueError, match=r"inactive_parent\.stray.*Deactivate"):
+        get_coupled_cyipopt_solver(m)
+    m_first = halite_model("first_order")
+    m_first.live = ExternalGreyBoxBlock()
+    m_first.live.set_external_model(Square())
+    m_first.inactive_parent = p.Block()
+    m_first.inactive_parent.stray = ExternalGreyBoxBlock()
+    m_first.inactive_parent.stray.set_external_model(Square())
+    m_first.inactive_parent.deactivate()
+    with pytest.raises(ValueError, match=r"inactive_parent\.stray.*Deactivate"):
+        get_coupled_cyipopt_solver(m_first)
+    m.inactive_parent.stray.deactivate()
+    assert get_coupled_cyipopt_solver(m).options.get("hessian_approximation", "exact") == "exact"
+
 
 def test_options_without_epcsaft_blocks() -> None:
     upstream = signature(get_cyipopt_watertap_solver)
