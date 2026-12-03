@@ -44,17 +44,26 @@ def _basis(expr: Any, override: str | None) -> str:
     )
 
 
-def _molar_mass(expr: Any, key: str, supplied: Any, native: float) -> Any:
-    if supplied is None and hasattr(expr, "parent_block"):
+def _flowsheet_molar_mass(expr: Any, key: str, supplied: Any) -> Any:
+    if supplied is not None and key in supplied:
+        return supplied[key]
+    if hasattr(expr, "parent_block"):
         owner = expr.parent_block()
-        supplied = getattr(owner, "mw_comp", None)
-        if supplied is None:
-            supplied = getattr(getattr(owner, "params", None), "mw_comp", None)
-    if supplied is None or key not in supplied:
+        owner_mw = getattr(owner, "mw_comp", None)
+        if owner_mw is None:
+            owner_mw = getattr(getattr(owner, "params", None), "mw_comp", None)
+        if owner_mw is not None and key in owner_mw:
+            return owner_mw[key]
+    return None
+
+
+def _molar_mass(expr: Any, key: str, supplied: Any, native: float) -> Any:
+    entry = _flowsheet_molar_mass(expr, key, supplied)
+    if entry is None:
         if native <= 0:
             raise ValueError(f"The Engine has no molar mass for {key}. Supply flowsheet molar_masses")
         return native
-    mass = magnitude(supplied[key], u.kg / u.mol)
+    mass = magnitude(entry, u.kg / u.mol)
     mw = value(mass)
     if not math.isfinite(mw) or mw <= 0:
         raise ValueError(f"Molar mass of {key} must be positive, got {mw} kg/mol")
@@ -124,6 +133,8 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
         if basis == "molality" and key == solvent:
             if mw <= 0:
                 raise ValueError(f"Solvent {key} requires an Engine molar mass for molality")
+            owner_expr = source[key] if isinstance(source, Mapping) and key in source else at(probe)
+            _molar_mass(owner_expr, key, config.molar_masses, mw)
             supplied[key] = 1.0 / mw
             continue
         expr = at(key)
@@ -137,7 +148,6 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
             floor is not None
             and charges[key]
             and getattr(expr, "is_variable_type", lambda: False)()
-            and not expr.fixed
             and (expr.lb is None or expr.lb < floor)
         ):
             floor_variables.append(expr)

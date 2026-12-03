@@ -39,8 +39,9 @@ the explicit basis "mol/s", "kg/s", "mol/m³", "kg/m³" or "mol/kg" for bare
 inputs. Mass bases use molar_masses keyed by flowsheet species, the property's mw_comp, or
 Engine masses in kg/mol. The Held 2008 packet requires flowsheet masses for its
 ions. For molality, supply the solutes and, for solvents other than water, the
-flowsheet solvent name. Bare state inputs use K and Pa. An optional ion_floor
-sets lower bounds on directly supplied ion variables in their flowsheet units.
+flowsheet solvent name. Bare state inputs use K and Pa. By default ion_floor
+(1e-20) sets positive lower bounds on directly supplied ion variables in their
+flowsheet units (pass ion_floor=None to leave bounds unchanged).
 
 The outputs density (mol/m³), molar_enthalpy (J/mol, requires thermochemistry),
 ln_fugacity_coefficient (by flowsheet species), water_activity, ln_water_activity

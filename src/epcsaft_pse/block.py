@@ -67,7 +67,6 @@ class EpcsaftBlockData(ProcessBlockData):
         "basis",
         "solvent",
         "counter_ion",
-        "ion_floor",
         "molar_masses",
         "outputs",
         "neutral_reference",
@@ -79,6 +78,7 @@ class EpcsaftBlockData(ProcessBlockData):
         ("derivatives", "exact"),
         ("index", ()),
         ("solids", ()),
+        ("ion_floor", 1e-20),
         ("charge_tolerance", 1e-6),
     ):
         CONFIG.declare(option, ConfigValue(default=default))

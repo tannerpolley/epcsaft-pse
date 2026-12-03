@@ -465,3 +465,109 @@ def test_explicit_vapor_branch() -> None:
     failed = m.b.audit()["endpoint"]
     assert failed["status"] == "failed" and "branch_mismatch" in failed["message"]
     assert p.value(m.b.outputs[key]) == density
+
+
+def test_molality_and_partial_molar_mass_warnings() -> None:
+    model = mixture(BRINE, NACL)
+    # Molality warns on owner mw_comp solvent mismatch while keeping Engine 1/M_w.
+    m = p.ConcreteModel()
+    m.mw_comp = p.Param(
+        NACL, initialize={"water": 0.018, **{k: ION_MASS[k] for k in NACL[1:]}}, units=u.kg / u.mol
+    )
+    m.molality = p.Var(NACL[1:], initialize={k: 1.0 for k in NACL[1:]}, units=u.mol / u.kg)
+    with pytest.warns(UserWarning, match="Molar mass of water"):
+        m.b = EpcsaftBlock(
+            model=model,
+            state={"temperature": 298.15, "pressure": 1e5},
+            composition=m.molality,
+            counter_ion=NACL[-1],
+            outputs={("water_activity", None): None},
+        )
+    m.b.initialize()
+    assert p.value(m.b.outputs["water_activity", None]) == pytest.approx(0.9667314676618967, rel=1e-10)
+
+    # Molality also warns when an explicit mismatched solvent mass is passed.
+    m_explicit = p.ConcreteModel()
+    m_explicit.molality = p.Var(NACL[1:], initialize={k: 1.0 for k in NACL[1:]}, units=u.mol / u.kg)
+    with pytest.warns(UserWarning, match="Molar mass of water"):
+        m_explicit.b = EpcsaftBlock(
+            model=model,
+            state={"temperature": 298.15, "pressure": 1e5},
+            composition=m_explicit.molality,
+            counter_ion=NACL[-1],
+            molar_masses={"water": 0.018 * u.kg / u.mol},
+            outputs={("water_activity", None): None},
+        )
+
+    # Partial molar_masses falls through to owner mw_comp for omitted species.
+    m_partial = p.ConcreteModel()
+    m_partial.mw_comp = p.Param(["water"], initialize={"water": 0.018}, units=u.kg / u.mol)
+    m_partial.flow = p.Var(
+        NACL,
+        initialize={"water": 0.96 * 0.018, **{k: 0.02 * ION_MASS[k] for k in NACL[1:]}},
+        units=u.kg / u.s,
+    )
+    with pytest.warns(UserWarning, match="Molar mass of water"):
+        m_partial.b = EpcsaftBlock(
+            model=model,
+            state={"temperature": 298.15, "pressure": 1e5},
+            composition=m_partial.flow,
+            counter_ion=NACL[-1],
+            molar_masses=ION_MASS,
+            outputs={("density", None): None},
+        )
+    m_partial.b.initialize()
+    expected = direct(model, 298.15, 1e5, (0.96, 0.02, 0.02)).molar_density
+    assert p.value(m_partial.b.outputs["density", None]) == pytest.approx(expected, rel=1e-10)
+
+
+def test_default_ion_floor_and_fixed_ion_bounds(caplog: pytest.LogCaptureFixture) -> None:
+    model = mixture(BRINE, NACL)
+    m = p.ConcreteModel()
+    m.flow = p.Var(NACL, initialize={"water": 0.96, "sodium-cation": 0.02, "chloride-anion": 0.02}, units=u.mol / u.s)
+    m.flow["sodium-cation"].fix(0.02)
+    with caplog.at_level("INFO", logger="epcsaft_pse"):
+        m.b = EpcsaftBlock(
+            model=model,
+            state={"temperature": 298.15 * u.K, "pressure": 1e5 * u.Pa},
+            composition=m.flow,
+            counter_ion="chloride-anion",
+            outputs={("osmotic_pressure", None): None},
+        )
+    assert m.flow["water"].lb is None
+    assert m.flow["sodium-cation"].lb == 1e-20
+    assert m.flow["chloride-anion"].lb == 1e-20
+    assert "sodium-cation" in caplog.text and "chloride-anion" in caplog.text
+    m.flow["sodium-cation"].unfix()
+    assert m.flow["sodium-cation"].lb == 1e-20
+
+    # Default floor keeps Ipopt optimal under bound_relax_factor=0 on unbounded ions.
+    m.flow["water"].fix()
+    m.flow["chloride-anion"].fix()
+    m.b.initialize()
+    m.obj = p.Objective(expr=m.b.outputs["osmotic_pressure", None])
+    solver = p.SolverFactory("ipopt")
+    solver.options["bound_relax_factor"] = 0.0
+    result = solver.solve(m, tee=False)
+    assert result.solver.termination_condition == p.TerminationCondition.optimal
+
+    # Tighter caller bounds are preserved and ion_floor=None opts out.
+    m_opt = p.ConcreteModel()
+    m_opt.flow = p.Var(
+        NACL,
+        initialize={"water": 0.96, "sodium-cation": 0.02, "chloride-anion": 0.02},
+        units=u.mol / u.s,
+    )
+    m_opt.flow["sodium-cation"].setlb(1e-3)
+    m_opt.b = EpcsaftBlock(
+        model=model,
+        state={"temperature": 298.15 * u.K, "pressure": 1e5 * u.Pa},
+        composition=m_opt.flow,
+        counter_ion="chloride-anion",
+        outputs={("density", None): None},
+    )
+    assert m_opt.flow["sodium-cation"].lb == 1e-3
+    assert m_opt.flow["chloride-anion"].lb == 1e-20
+
+    m_none = case("C1", "mol/s", {("density", None): None}, ion_floor=None)
+    assert all(v.lb is None for v in m_none.flow.values())
