@@ -71,6 +71,27 @@ The helper registers the Engine
 ASL library alongside existing libraries. Install the PyNumero ASL library
 with `idaes get-extensions` if needed.
 
+## Hybrid brine concentration example
+
+Run `python -m epcsaft_pse.examples.hybrid_brine` in the configured environment.
+At 298.15 K and 1 bar the example optimizes water recovery and HCl dose subject
+to calcite scaling tendency ≤ 1. Reaktoro supplies the tendency and outlet pH.
+ePC-SAFT supplies the NaCl concentrate's osmotic pressure. The objective weights
+are illustrative and carry no real-plant claim.
+
+The importable `main(initial_recovery=0.3, derivatives="exact")` returns the
+optimum, block audit, and signed balance residuals in mol/s. The separator
+balances use analytical feed and outlet flows. Reaktoro reconstructs the
+undosed concentrate at pH 7.5. This adjusts H, O, and Cl, including about
++0.000133 mol/s of Cl at the optimum. The result reports each adjustment.
+Across subsequent HCl dosing, all six elements close on the speciated basis.
+
+The model divides each separator balance by its feed rate and scales the HCl
+dose by 1,000 s/mol. The solver uses `tol=1e-10`, `constr_viol_tol=1e-10`, and
+`dual_inf_tol=1e-8`. Run `pytest --pyargs epcsaft_pse.examples` to check both
+starting recoveries and both Hessian modes against the pinned optimum, standalone
+Reaktoro, and native ePC-SAFT.
+
 ## Access
 
 Outside users should wait for the next public ePC-SAFT Engine release
