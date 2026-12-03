@@ -40,12 +40,19 @@ for asset in "$wheel" "$wheel.sha256" release.json; do
     fi
 done
 
-# The Engine publishes D1 as a separate data packet at the same source commit.
-packet=data/packets/sodium-acetate-butanol-reacting-lle/1
-packet_url="https://raw.githubusercontent.com/tannerpolley/epcsaft/$commit/$packet"
-for file in packet.toml parameters/parameters.json parameters/reactions.json provenance/source-origin.toml; do
-    target="$wheel_dir/$packet/$file"
-    mkdir -p -- "$(dirname -- "$target")"
-    curl --fail --silent --show-error --location "$packet_url/$file" --output "$download/packet-file"
-    mv -- "$download/packet-file" "$target"
+# Source packets ship separately from the wheel, at the same pinned commit.
+fetch_packet_file() {
+    local path="data/packets/$1/$2"
+    mkdir -p -- "$(dirname -- "$wheel_dir/$path")"
+    curl --fail --silent --show-error --location \
+        "https://raw.githubusercontent.com/tannerpolley/epcsaft/$commit/$path" --output "$download/packet-file"
+    mv -- "$download/packet-file" "$wheel_dir/$path"
+}
+for packet in sodium-acetate-butanol-reacting-lle/1 gross-2001-methane-ethane/3 \
+    held-cameretti-sadowski-2008/3 held-2014-strategy2/1 nist-janaf-1998-halite/2; do
+    fetch_packet_file "$packet" packet.toml
+    fetch_packet_file "$packet" parameters/parameters.json
+done
+for file in parameters/reactions.json provenance/source-origin.toml; do
+    fetch_packet_file sodium-acetate-butanol-reacting-lle/1 "$file"
 done

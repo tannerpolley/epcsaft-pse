@@ -11,6 +11,47 @@ The package is licensed under [GNU GPLv3](LICENSE). The current Engine pin
 requires CPython 3.13 on Linux x86-64 with glibc 2.39 or newer
 (`manylinux_2_39`).
 
+## Homogeneous pressure properties
+
+Attach an EpcsaftBlock to a Pyomo model or IDAES flowsheet. Supply an Engine
+Mixture with the desired parameter and thermochemistry records. This example
+binds osmotic pressure to an existing variable on a liquid brine flowsheet.
+
+```python
+from epcsaft_pse import EpcsaftBlock
+
+m.brine = EpcsaftBlock(
+    model=mixture,
+    state={"temperature": sb.temperature, "pressure": sb.pressure},
+    composition=sb.flow_mol_phase_comp, index=("Liq",),
+    species={"H2O": "water", "Na_+": "sodium-cation", "Cl_-": "chloride-anion"},
+    counter_ion="Cl_-",
+    outputs={("osmotic_pressure", None): m.osmotic_pressure, ("water_activity", None): None},
+)
+m.brine.initialize()
+water_activity = m.brine.outputs["water_activity", None]
+audit = m.brine.audit()
+```
+
+Composition can also be a mapping from flowsheet species names to expressions.
+The block converts unit-bearing flows and concentrations to mole weights. Use
+the explicit basis "mol/s", "kg/s", "mol/m³", "kg/m³" or "mol/kg" for bare
+inputs. Mass bases use molar_masses keyed by flowsheet species, the property's mw_comp, or
+Engine masses in kg/mol. The Held 2008 packet requires flowsheet masses for its
+ions. For molality, supply the solutes and, for solvents other than water, the
+flowsheet solvent name. Bare state inputs use K and Pa. An optional ion_floor
+sets lower bounds on directly supplied ion variables in their flowsheet units.
+
+The outputs density (mol/m³), molar_enthalpy (J/mol, requires thermochemistry),
+ln_fugacity_coefficient (by flowsheet species), water_activity, ln_water_activity
+and osmotic_pressure (Pa) use the declared phase, liquid by default. For
+saturation_index, supply Engine solids and their neutral_reference and index the
+output by solid name. Its natural-log convention equals the Engine's
+solid_saturation. The default derivatives="exact" supplies the full Hessian.
+Select derivatives="first_order" for a limited-memory solve. initialize() sets
+the output values and scales. update_scaling() refreshes scales after a state
+change, and audit() reports the density-root and charge checks.
+
 ## Access
 
 Outside users should wait for the next public ePC-SAFT Engine release
@@ -43,8 +84,9 @@ checksum, compares GitHub's asset digest, verifies the tag target and checks
 the release manifest against [engine-pin.json](engine-pin.json). It keeps the
 verified wheel under `build/engine-wheels/` because the installed Engine
 hashes its local wheel file to report provenance. The script fetches the
-sodium acetate/water/1-butanol data packet from the public Engine source at the
-same commit. The packet ships separately from the wheel.
+sodium acetate/water/1-butanol, methane/ethane, aqueous electrolyte and halite
+test packets from the public Engine source at the same commit. These packets
+ship separately from the wheel.
 
 Conda supplies the native cyipopt and Reaktoro modules. The virtual environment
 inherits those modules from its Conda interpreter and uv installs the locked
