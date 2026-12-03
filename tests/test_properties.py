@@ -7,7 +7,7 @@ import epcsaft as engine
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
-from engine_inputs import NACL, PACKETS, halite_declaration
+from engine_inputs import NACL, direct, halite_declaration, mixture
 from epcsaft.eos import property_asl_record
 from epcsaft.idaes import (
     PropertyExternalFunction,
@@ -41,29 +41,6 @@ UNITS = {
 }
 # These Held packets omit ionic molar masses. Supply them from the flowsheet.
 ION_MASS = {"sodium-cation": 0.02298977, "magnesium-cation": 0.024305, "chloride-anion": 0.035453}
-
-
-def mixture(packet: str, names: tuple[str, ...]) -> engine.Mixture:
-    params = engine.Parameters.from_packets(PACKETS, [(packet, names)])
-    # Constant Cp for an enthalpy interface test, with no claim to ion calorimetry.
-    form = engine.IdealPolynomial([30.0, 0.0], 300.0, 1000.0, 50.0)
-    interval = engine.IdealInterval(150, 350, True, True, engine.IdealCorrelation(form, 1e5))
-    thermo = engine.ThermochemistryRecord(1e5, [[interval] for _ in names])
-    return engine.Mixture(params, thermochemistry=thermo)
-
-
-def direct(model: engine.Mixture, T: float, P: float, x: Any) -> Any:
-    return model.pressure_actions(
-        T,
-        P,
-        x=x,
-        phase="liquid",
-        directions=[engine.PressureActionDirection(composition=[0.0] * len(x))],
-        observables=[
-            engine.PropertyObservable.TotalEnthalpy,
-            engine.PropertyObservable.LogFugacityCoefficient,
-        ],
-    )
 
 
 def case(case_id: str, basis: str, outputs: Any = None, packet: str | None = None, **options: Any) -> Any:
