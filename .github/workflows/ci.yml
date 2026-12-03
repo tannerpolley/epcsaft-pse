@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-dependency:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      UV_NO_CACHE: "true"
+      IDAES_DATA: ${{ github.workspace }}/build/idaes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch verified Engine inputs
+        env:
+          GH_TOKEN: ${{ secrets.EPCSAFT_DEV_WHEEL_TOKEN }}
+        run: scripts/fetch-engine-inputs.sh
+      - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
+        with:
+          miniforge-version: latest
+          activate-environment: epcsaft-pse-native
+          python-version: "3.13"
+          channels: conda-forge
+          channel-priority: strict
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          enable-cache: false
+      - name: Install native and locked Python dependencies
+        run: |
+          conda install --yes --override-channels -c conda-forge cyipopt reaktoro
+          uv venv --python "$CONDA_PREFIX/bin/python" --system-site-packages
+          uv sync --locked
+          .venv/bin/idaes get-extensions
+          .venv/bin/python -c 'import cyipopt, reaktoro; from reaktoro_pse.reaktoro_block import ReaktoroBlock'
+      - name: Check and test
+        run: |
+          .venv/bin/ruff check
+          .venv/bin/mypy src tests
+          .venv/bin/pytest --fail-on-skip

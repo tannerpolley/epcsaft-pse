@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling==1.30.1"]
+build-backend = "hatchling.build"
+
+[project]
+name = "epcsaft-pse"
+version = "0.1.0"
+description = "Process systems engineering interfaces for the ePC-SAFT Engine"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+dependencies = [
+    "epcsaft",
+    "idaes-pse==2.13.0",
+    "prommis",
+    "pyomo==6.10.1",
+    "reaktoro-pse==0.4.0",
+    "watertap==1.8.0",
+]
+
+[dependency-groups]
+dev = ["mypy", "pytest", "ruff"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+epcsaft = { path = "build/engine-wheels/main-a30fb90db7e4000efd99affc01570f878714ae40/epcsaft-0.1.2-cp313-cp313-manylinux_2_39_x86_64.whl" }
+prommis = { git = "https://github.com/prommis/prommis.git", rev = "68c88dba2b03b39357995b5c53d04337be66a6bd" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
