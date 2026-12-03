@@ -6,28 +6,17 @@ import sys
 import weakref
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from epcsaft import equilibrium as eq
 from equilibrium_cases import D1, Case, T, reacting
-from idaes.core import (  # type: ignore[import-untyped]
-    Component,
-    FlowDirection,
-    FlowsheetBlock,
-    LiquidPhase,
-    MaterialFlowBasis,
-    PhysicalParameterBlock,
-    StateBlock,
-    StateBlockData,
-    declare_process_block_class,
-)
+from idaes.core import FlowDirection, FlowsheetBlock  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
-from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 
 from epcsaft_pse import (
@@ -35,55 +24,17 @@ from epcsaft_pse import (
     get_coupled_cyipopt_solver,
     mscontactor_reactions,
 )
+from epcsaft_pse.examples.reactive_sx import (
+    AQ,
+    AQUEOUS_INLET_SHARE,
+    ORG,
+    REACTION_KEYS,
+    StreamParameters,
+    StreamStateData,
+)
 from epcsaft_pse.mscontactor import _imposed_rows
 
 u = p.units
-AQ, ORG = "aqueous", "organic"
-KEYS = {"HAc": D1[5], "H2O": D1[6]}
-if TYPE_CHECKING:
-
-    class StreamParameters(PhysicalParameterBlock): ...
-
-    class StreamState(StateBlock): ...
-
-
-@declare_process_block_class("StreamParameters")
-class StreamParameterData(PhysicalParameterBlock):
-    CONFIG = PhysicalParameterBlock.CONFIG()
-    CONFIG.declare("phase", ConfigValue())
-    CONFIG.declare("components", ConfigValue(default=D1))
-
-    def build(self) -> None:
-        super().build()
-        self.add_component(self.config.phase, LiquidPhase())
-        for j in self.config.components:
-            self.add_component(j, Component())
-        self._state_block_class = StreamState
-
-    @classmethod
-    def define_metadata(cls, obj: Any) -> None:
-        obj.add_default_units({"time": u.s, "length": u.m, "mass": u.kg, "amount": u.mol, "temperature": u.K})
-
-
-@declare_process_block_class("StreamState", block_class=StateBlock)
-class StreamStateData(StateBlockData):
-    def build(self) -> None:
-        super().build()
-        self.flow = p.Var(self.component_list, units=u.mol / u.s, initialize=0)
-        self.temperature = p.Var(units=u.K, initialize=T)
-        self.pressure = p.Var(units=u.Pa, initialize=1e5)
-
-    def define_state_vars(self) -> dict[str, Any]:
-        return {"flow": self.flow, "temperature": self.temperature, "pressure": self.pressure}
-
-    def get_material_flow_basis(self) -> Any:
-        return MaterialFlowBasis.molar
-
-    def get_material_flow_terms(self, phase: str, j: str) -> Any:
-        return self.flow[j]
-
-    def get_enthalpy_flow_terms(self, phase: str) -> Any:
-        return 0 * u.W
 
 
 def contactor(
@@ -97,9 +48,6 @@ def contactor(
     m = p.ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
     streams = {}
-    # Split the Table S1 bulk feed between the two inlets: the aqueous feed carries
-    # the salt and most of the water, while most of the butanol enters at the far end.
-    partition = dict(zip(D1, (0.85, 0.05, 0.99, 0.99, 0, 0, 0), strict=True))
     for s in (AQ, ORG):
         props = StreamParameters(phase="Aq" if s == AQ else "Org")
         m.fs.add_component(s + "_params", props)
@@ -119,7 +67,7 @@ def contactor(
             continue
         inlet = getattr(m.fs.unit, s + "_inlet_state")[0]
         for j, amount in case.feed.items():
-            f = partition[j]
+            f = AQUEOUS_INLET_SHARE[j]
             n = scale * amount * (f if s == AQ else 1 - f)
             inlet.flow[j].fix(n)
             for state in states.values():
@@ -132,7 +80,7 @@ def contactor(
 
 
 def attach(case: Case, m: Any, **changes: Any) -> Any:
-    kwargs = case.options | {"temperature": m.fs.temperature, "reaction_keys": KEYS} | changes
+    kwargs = case.options | {"temperature": m.fs.temperature, "reaction_keys": REACTION_KEYS} | changes
     return adapt_mscontactor(m.fs.unit, model=case.model, problem=case.problem, **kwargs)
 
 
@@ -206,7 +154,11 @@ def test_e4_contactor() -> None:
         ({}, {"identity_component": D1[1]}, r"1-butanol: x\[aqueous\]=.*x\[organic\]="),
     ],
 )
-def test_refusals(settings: dict[str, Any], changes: dict[str, Any], message: str) -> None:
+def test_refusals(
+    settings: dict[str, Any], changes: dict[str, Any], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build IDAES energy rows to check that the isothermal adapter rejects them.
+    monkeypatch.setattr(StreamStateData, "get_enthalpy_flow_terms", lambda self, phase: 0 * u.W)
     case, m = contactor(1, settings)
     with pytest.raises(ValueError, match=message):
         attach(case, m, **changes)

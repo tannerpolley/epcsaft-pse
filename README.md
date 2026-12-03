@@ -224,6 +224,56 @@ enthalpy cancels in the duty. The inlet is held all liquid for its enthalpy
 calculation. The sylvite
 declaration provides its dissolution law and molar volume only.
 
+### Reactive countercurrent solvent extraction (S8c)
+
+Run `python -m epcsaft_pse.examples.reactive_sx`. Five isothermal
+`MSContactor` stages use the published sodium acetate/water/1-butanol D1
+packet v1. The two inlets carry 1 mol/s combined, on the species basis
+of an equal-mass blend of the first measured tie-line endpoints. The aqueous
+inlet carries 85% of the water, 5% of the 1-butanol and 99% of the sodium
+acetate. The organic inlet carries the balance. Both phases admit all
+seven species. The reaction constants use the water infinite-dilution
+molality standard state at 1 mol/kg.
+
+`adapt_mscontactor` scales bound flow variables and their equations by
+the inverse initialized flow magnitude. The solver uses exact Engine ASL
+derivatives with `tol=1e-12` and `constr_viol_tol=1e-12`. The five-stage
+solve terminates optimal, with at most 3.84e-16 scaled inventory residual,
+3.78e-16 charge residual relative to absolute charge flow, and 5.33e-13
+relative error against direct native replay. The acceptance limit for
+each check is 1e-10. Inventory scales use the inlet inventory or the sum of
+absolute balance terms when the inlet inventory is zero. All five stage
+audits recover the same cold split and find no stability witness in the
+trial set.
+
+The raffinate and extract are 0.701423 and 0.298577 mol/s. The extract
+contains 1.0343% of the inlet sodium acetate on a sodium basis and 1.0366%
+of the total inlet acetate on an acetate plus acetic acid basis. The
+cascade forms 5.336e-7 mol/s acetic acid, of which 65.59% leaves in the
+extract. The raffinate carries 0.003104 mol/s of 1-butanol, 1.8788% of the
+combined inlet. The extract carries 0.136181 mol/s of water, 16.9195% of
+the combined inlet. Subtracting the same-phase inlet flows gives a net
+aqueous 1-butanol transfer of −0.005156 mol/s and a net organic water
+transfer of +0.015450 mol/s. The module prints all stage compositions.
+
+Four single-stage comparisons use the CH₃COONa tie lines from
+**Mohammad et al. (2016), supporting information Table S1**. Ascani et al.
+(2022) supplies the acetic acid inputs in D1. The comparison uses the Engine's
+ternary mass-fraction basis with sodium as the analytical salt marker. The
+mean absolute mass-fraction deviation is 0.010400 over both phases, beside
+the source's Table 4 value of 0.01793. Twenty-three of 24 deviations exceed
+the reported measurement standard uncertainty. Aqueous 1-butanol is
+underpredicted in all four rows, by up to 0.025437 in mass fraction. Organic
+salt is also underpredicted in all four rows. The module prints every signed
+deviation. These discrepancies limit the example to numerical verification
+of the flowsheet coupling. [Mohammad et al. (2016)](https://doi.org/10.1016/j.fluid.2016.05.001)
+[Ascani et al. (2022)](https://doi.org/10.1039/D2CC02943J)
+
+The domain is **298.15 K and 1 bar only**. A vanishing liquid phase is
+outside the domain. D1 sets unprinted pair `k_ij` and `l_ij` to zero and
+uses uncorrected Wolbach–Sandler rules for unprinted acetic acid
+cross-association pairs.
+
 ### Hybrid brine concentration (S8d)
 
 Run `python -m epcsaft_pse.examples.hybrid_brine` in the configured environment.
@@ -278,8 +328,8 @@ the release manifest against [engine-pin.json](engine-pin.json). It keeps the
 verified wheel under `build/engine-wheels/` because the installed Engine
 hashes its local wheel file to report provenance. The script fetches the
 sodium acetate/water/1-butanol, water/isobutanol, methane/ethane, aqueous electrolyte and halite
-test packets from the public Engine source at the same commit. These packets
-ship separately from the wheel.
+test packets and the S8c Table S1 comparison inputs from the public Engine
+source at the same commit. These files ship separately from the wheel.
 
 Conda supplies the native cyipopt and Reaktoro modules. The virtual environment
 inherits those modules from its Conda interpreter and uv installs the locked

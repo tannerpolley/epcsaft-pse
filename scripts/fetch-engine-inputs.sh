@@ -60,6 +60,10 @@ done
 for file in parameters/reactions.json provenance/source-origin.toml; do
     fetch_packet_file sodium-acetate-butanol-reacting-lle/1 "$file"
 done
+# Mohammad et al. (2016) SI tie lines and their reported uncertainty.
+for file in table-s1-ch3coona.csv source-values.json; do
+    fetch_source_file "engine/tests/cases/sodium-acetate-butanol-reacting-lle/inputs/source/$file"
+done
 for file in packet.toml observations/hamer-wu-1972-aqueous-alkali-halides.csv sources/hamer-wu-1972-aqueous-alkali-halides.yaml; do
     fetch_packet_file hamer-wu-1972-aqueous-alkali-halides/1 "$file"
 done

@@ -1,7 +1,5 @@
 """S6a declarations on the installed wheel's packet revisions."""
 
-import json
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,18 +9,18 @@ from epcsaft import equilibrium as eq
 from epcsaft import regression
 
 from epcsaft_pse.examples._salt_inputs import mixed_salt_declaration
+from epcsaft_pse.examples.reactive_sx import (
+    EQUILIBRIUM_OPTIONS,
+    PACKET,
+    reacting_problem,
+    table_s1_rows,
+)
+from epcsaft_pse.examples.reactive_sx import (
+    SPECIES as D1,
+)
 
 WATER, NA, CL = NACL
 K = "potassium-cation"
-D1 = (
-    WATER,
-    "1-butanol",
-    NA,
-    "acetate-anion",
-    "acetic-acid",
-    "hydrogen-cation",
-    "hydroxide-anion",
-)
 T = 298.15
 
 
@@ -90,57 +88,6 @@ def salts(multiple: bool) -> Case:
 
 
 def reacting() -> Case:
-    packet = "sodium-acetate-butanol-reacting-lle/1"
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(packet, D1)]))
-    # Engine D1 source CSV, Table S1 row 1 (Mohammad et al. 2016 SI): equal masses of each endpoint.
-    masses = (18.01528, 74.1216, 82.03379)
-    w, b, salt = [
-        (a + o) / mw
-        for a, o, mw in zip((0.8713, 0.0425, 0.0863), (0.1655, 0.8330, 0.0015), masses, strict=True)
-    ]
-    total = w + b + 2 * salt
-    feed = dict(zip(D1, [n / total for n in (w, b, salt, salt, 0, 0, 0)], strict=True))
-    s = feed[NA]
-    aq, org = (
-        [0.0, 0.01, 1.5 * s, 1.5 * s, 1e-7, 1e-12, 1e-6],
-        [0.3, 0.0, s / 10, s / 10, 1e-7, 1e-12, 1e-8],
-    )
-    aq[0], org[1] = 1 - sum(aq[1:]), 1 - org[0] - sum(org[2:])
-    records = json.loads((PACKETS / packet / "parameters/reactions.json").read_text())["reactions"]
-    reactions = [
-        eq.Reaction(
-            r["stoichiometry"],
-            name=name,
-            reference=eq.ReactionReference(eq.ReferenceSourceBasis.CommonMolalityInfiniteDilution),
-            correlation=eq.ReactionLogPolynomial(
-                -r["pK"] * math.log(10), 0, 0, 0, T, T, T, "molality-pK-" + name
-            ),
-        )
-        for name, r in records.items()
-    ]
-    problem = eq.Problem(
-        T=T,
-        P=1e5,
-        feed=eq.Amounts(feed),
-        row_tolerance=1e-10,
-        reactions=reactions,
-        neutral_reference=eq.NeutralReference(
-            solvent=WATER,
-            standard_molality_mol_per_kg=1,
-            solute_molality_ratios={k: 1 for k in D1[1:]},
-        ),
-        phases=[
-            eq.Phase("aqueous", kind="liquid", support=D1, composition_guess=aq),
-            eq.Phase("organic", kind="liquid", support=D1, composition_guess=org),
-        ],
-    )
-    return Case(
-        model,
-        problem,
-        feed,
-        {
-            "counter_ion": "acetate-anion",
-            "identity_component": WATER,
-            "minimum_gap": 0.1,
-        },
-    )
+    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(PACKET, D1)]))
+    problem, feed = reacting_problem(model, table_s1_rows()[0])
+    return Case(model, problem, feed, EQUILIBRIUM_OPTIONS)
