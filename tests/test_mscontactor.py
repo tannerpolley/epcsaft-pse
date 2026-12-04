@@ -14,9 +14,11 @@ import pytest
 from epcsaft import equilibrium as eq
 from equilibrium_cases import D1, Case, T, reacting
 from idaes.core import FlowDirection, FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.core.solvers import get_solver  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from prommis.solvent_extraction.solvent_extraction import SolventExtraction  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 
 from epcsaft_pse import (
@@ -147,8 +149,9 @@ def test_e4_contactor() -> None:
         ({AQ: {"has_energy_balance": True}}, {}, "has_energy_balance"),
         ({ORG: {"has_energy_balance": True}}, {}, "has_energy_balance"),
         ({ORG: {"has_pressure_balance": True}}, {}, "organic pressure balance"),
-        ({AQ: {"has_pressure_balance": False}}, {}, "aqueous feed and pressure balance"),
-        ({AQ: {"has_feed": False}}, {}, "aqueous feed and pressure balance"),
+        ({AQ: {"has_pressure_balance": False}}, {}, "Supply pressure.*has_pressure_balance=False"),
+        ({}, {"pressure": 1e5}, "Omit pressure.*has_pressure_balance=True"),
+        ({AQ: {"has_feed": False}}, {}, "aqueous feed"),
         ({}, {"reaction_keys": {"HAc": D1[5], "H2O": D1[5]}}, "Repeated reaction key"),
         ({}, {"reaction_keys": {"HAc": D1[2], "H2O": D1[6]}}, "Singular"),
         ({}, {"identity_component": D1[1]}, r"1-butanol: x\[aqueous\]=.*x\[organic\]="),
@@ -199,6 +202,113 @@ def test_organic_only_product_without_transfers() -> None:
     pairs, matrix = _imposed_rows(m.fs.unit, generated, (AQ, ORG), phases, {})
     assert pairs == [(ORG, D1[4])]
     np.testing.assert_array_equal(matrix, [[1]])
+
+
+def prommis_extraction() -> tuple[Case, Any]:
+    case = reacting()
+    supports = {AQ: (D1[0], D1[2], D1[3], D1[5], D1[6]), ORG: (D1[1], D1[4])}
+    phases = {AQ: "Aq", ORG: "Org"}
+    case.feed[D1[4]] = 0.01
+    assert not isinstance(case.problem.phases, eq.Discover)
+    declared = []
+    for phase in case.problem.phases:
+        js = supports[phase.name]
+        original = phase.composition_guess
+        assert isinstance(original, tuple)
+        guess = [original[D1.index(j)] for j in js]
+        total = sum(guess)
+        declared.append(replace(phase, support=js, composition_guess=[x / total for x in guess]))
+    case.problem = replace(case.problem, phases=declared, feed=eq.Amounts(case.feed))
+    case.options = case.options | {"temperature": T, "reaction_keys": {"HAc": D1[4], "H2O": D1[6]}}
+    m = p.ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.aqueous_params = StreamParameters(phase=phases[AQ], components=supports[AQ])
+    m.fs.organic_params = StreamParameters(phase=phases[ORG], components=supports[ORG])
+    m.fs.extraction = SolventExtraction(
+        number_of_finite_elements=1,
+        aqueous_stream={"property_package": m.fs.aqueous_params},
+        organic_stream={"property_package": m.fs.organic_params},
+        heterogeneous_reaction_package=mscontactor_reactions(case.problem, phases=phases),
+    )
+    unit = m.fs.extraction.mscontactor
+    for s, js in supports.items():
+        inlet = getattr(unit, s + "_inlet_state")[0]
+        outlet = getattr(unit, s)[0, 1]
+        for j in js:
+            inlet.flow[j].fix(case.feed[j])
+            outlet.flow[j].set_value(case.feed[j])
+    return case, m
+
+
+@pytest.mark.parametrize("with_state", [False, True])
+def test_prommis_solvent_extraction(with_state: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not with_state:
+        build = StreamStateData.build
+
+        def build_flow_only(state: StreamStateData) -> None:
+            build(state)
+            state.del_component("temperature")
+            state.del_component("pressure")
+
+        monkeypatch.setattr(StreamStateData, "build", build_flow_only)
+        monkeypatch.setattr(StreamStateData, "define_state_vars", lambda self: {"flow": self.flow})
+
+    case, m = prommis_extraction()
+    extraction = m.fs.extraction
+    unit = extraction.mscontactor
+    pressure = case.problem.P
+    pressure_spec: Any = pressure
+    if not with_state:
+        m.fs.pressure = p.Var(m.fs.time, unit.elements, initialize=1, units=u.bar)
+        m.fs.pressure_specification = p.Constraint(expr=m.fs.pressure[0, 1] == 1 * u.bar)
+        pressure_spec = m.fs.pressure
+    assert not unit.config.streams[AQ].has_pressure_balance
+    assert not unit.config.streams[ORG].has_pressure_balance
+    assert not unit.stream_component_interactions
+    assert not extraction._get_performance_contents()["exprs"]
+
+    stages = adapt_mscontactor(
+        extraction, model=case.model, problem=case.problem, pressure=pressure_spec, **case.options
+    )
+    assert_units_consistent(m)
+    assert degrees_of_freedom(m) == 0
+    stage = stages.stages[0, 1]
+    for name in ("temperature_specification", "equal_temperature", "pressure_specification", "equal_pressure"):
+        assert hasattr(stage, name) == with_state
+    solver = get_solver("ipopt", solver_options={"tol": 1e-12, "constr_viol_tol": 1e-12})
+    result = solver.solve(m)
+    assert result.solver.termination_condition == p.TerminationCondition.optimal, result.solver
+
+    expected = eq.solve_equilibrium(case.model, case.problem)
+    assert expected.success, expected.message
+    for i, s in enumerate((AQ, ORG)):
+        state = getattr(unit, s)[0, 1]
+        if with_state:
+            assert p.value(state.temperature) == pytest.approx(T)
+            assert p.value(state.pressure) == pytest.approx(pressure)
+        else:
+            assert not hasattr(state, "temperature") and not hasattr(state, "pressure")
+        x = dict(zip(D1, expected.phase_mole_fractions(i), strict=True))
+        for j in state.component_list:
+            assert p.value(state.flow[j]) == pytest.approx(expected.amounts[i] * x[j], rel=1e-6, abs=0)
+    audit = stages.audit()[0, 1]
+    assert audit["cold"]["status"] == "same" and audit["charge"]["status"] == "passed"
+    assert len(audit["conserved_outlets"]) == 5
+    assert all(row["status"] == "same" for row in audit["conserved_outlets"].values())
+
+
+def test_active_distribution_constraint() -> None:
+    case, m = prommis_extraction()
+    extraction = m.fs.extraction
+    unit = extraction.mscontactor
+    extraction.del_component(extraction.distribution_extent_constraint)
+    extraction.distribution_extent_constraint = p.Constraint(
+        m.fs.time,
+        unit.elements,
+        rule=lambda b, t, e: unit.organic[t, e].flow[D1[4]] == unit.aqueous[t, e].flow[D1[3]],
+    )
+    with pytest.raises(ValueError, match="ePC-SAFT equilibrium replaces fixed distribution coefficients"):
+        adapt_mscontactor(extraction, model=case.model, problem=case.problem, pressure=1e5, **case.options)
 
 
 def test_side_feed_and_generated_package() -> None:

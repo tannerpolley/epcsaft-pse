@@ -1,6 +1,8 @@
 """S4 halite saturation at 298.15 K and 101325 Pa, on a one kg water basis."""
 
 import os
+import subprocess
+import sys
 from inspect import signature
 from typing import Any
 
@@ -251,3 +253,20 @@ def test_asl_registration(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AmplInterface, "available", lambda: False)
     with pytest.raises(RuntimeError, match="libpynumero_ASL.*idaes get-extensions"):
         get_coupled_cyipopt_solver(m)
+
+
+def test_core_import_without_reaktoro() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                'import sys\nsys.modules["reaktoro_pse"] = None\n'
+                "from epcsaft_pse import EpcsaftBlock, adapt_mscontactor, mscontactor_reactions"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

@@ -102,14 +102,17 @@ after each solve. A failed audit preserves the solved output variables.
 
 ## Isothermal MSContactor stages
 
-Use two steady-state molar streams with distinct property-package phases. Give the
-aqueous stream a feed and a pressure balance. Disable both energy balances and
-the organic pressure balance. Specify any aqueous pressure change on the
-contactor. Set the boundary feeds and initialize the material flows on interior
-and side states before attaching the adapter.
+Use two steady-state molar streams with distinct property-package phases and an
+aqueous feed. Disable both energy balances and the organic pressure balance.
+With an aqueous pressure balance, omit the adapter's `pressure` argument and
+specify any pressure change on the contactor. With both pressure balances
+disabled, supply `pressure` in Pa or with compatible units, as a scalar or indexed
+by `(time, element)`. Set the boundary feeds and initialize the material flows on
+interior and side states before attaching the adapter.
 
 ```python
-from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
+from epcsaft_pse import adapt_mscontactor
+from idaes.core.solvers import get_solver
 
 stages = adapt_mscontactor(
     m.fs.contactor, model=mixture, problem=problem,
@@ -117,12 +120,13 @@ stages = adapt_mscontactor(
     counter_ion="acetate-anion", identity_component="water",
     reaction_keys={"HAc": "hydrogen-cation", "H2O": "hydroxide-anion"},
 )
-result = get_coupled_cyipopt_solver(m).solve(m)
+result = get_solver("ipopt").solve(m)
 audits = stages.audit()
 ```
 
-Each element equilibrates one second of incoming material at its aqueous outlet
-pressure and specified temperature. The two outlets share T and P. The adapter
+Each element equilibrates one second of incoming material at the specified
+temperature and its aqueous outlet or specified pressure. The adapter binds
+outlet temperature and pressure when the state blocks declare them. It
 sets and scales component-flow variables from native values in one sweep.
 For states that expose derived flow expressions, initialize their underlying
 state variables. The stage equations bind the flow expressions directly.
@@ -138,12 +142,21 @@ phase_names maps Engine phases to property-package phases. IDAES retains its
 generation variables in that construction. Direct attachment to a contactor
 with common components substitutes those generation terms into its balances.
 
+For PrOMMiS, pass the same generated package as
+`heterogeneous_reaction_package` when constructing `SolventExtraction`. Pass
+the extraction unit directly to `adapt_mscontactor` with `pressure` when using
+the default stream configuration. ePC-SAFT equilibrium supplies the phase split.
+Deactivate any existing `distribution_extent_constraint` rows before attaching.
+The `prommis` extra installs PrOMMiS. This path uses standard IDAES Ipopt.
+
 The audit returns the native charge, cold-solve and stability checks per
 element, plus actual and callback mol/s for each balance-determined outlet.
 A disagreement identifies the affected phase and component.
 
 ## Coupled cyipopt solves
 
+Install the `reaktoro` extra and the native cyipopt dependencies for coupled
+solves. The `watertap` extra installs WaterTAP for its property-package examples.
 Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
 Import the helper from `epcsaft_pse`. It accepts the solver options of
 reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
@@ -332,8 +345,11 @@ test packets and the S8c Table S1 comparison inputs from the public Engine
 source at the same commit. These files ship separately from the wheel.
 
 Conda supplies the native cyipopt and Reaktoro modules. The virtual environment
-inherits those modules from its Conda interpreter and uv installs the locked
-Python packages, including reaktoro-pse. IDAES supplies the PyNumero ASL library.
+inherits them from its Conda interpreter. The default uv dev group installs
+all three extras for the full test suite. For a PrOMMiS and standard Ipopt
+environment, use `uv sync --locked --no-dev --extra prommis` and install the
+IDAES extensions in that environment. IDAES supplies the Ipopt executable and
+the PyNumero ASL library.
 
 In this repository's GitHub settings, add the Actions secret
 `EPCSAFT_DEV_WHEEL_TOKEN` with a token scoped to read-only Contents access on

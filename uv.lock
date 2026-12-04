@@ -83,14 +83,23 @@ source = { editable = "." }
 dependencies = [
     { name = "epcsaft" },
     { name = "idaes-pse" },
-    { name = "prommis" },
     { name = "pyomo" },
+]
+
+[package.optional-dependencies]
+prommis = [
+    { name = "prommis" },
+]
+reaktoro = [
     { name = "reaktoro-pse" },
+]
+watertap = [
     { name = "watertap" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "epcsaft-pse", extra = ["prommis", "reaktoro", "watertap"] },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -99,15 +108,17 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "epcsaft", path = "build/engine-wheels/main-a30fb90db7e4000efd99affc01570f878714ae40/epcsaft-0.1.2-cp313-cp313-manylinux_2_39_x86_64.whl" },
-    { name = "idaes-pse", specifier = "==2.13.0" },
-    { name = "prommis", git = "https://github.com/prommis/prommis.git?rev=68c88dba2b03b39357995b5c53d04337be66a6bd" },
-    { name = "pyomo", specifier = "==6.10.1" },
-    { name = "reaktoro-pse", specifier = "==0.4.0" },
-    { name = "watertap", specifier = "==1.8.0" },
+    { name = "idaes-pse", specifier = ">=2.13" },
+    { name = "prommis", marker = "extra == 'prommis'", git = "https://github.com/prommis/prommis.git?rev=68c88dba2b03b39357995b5c53d04337be66a6bd" },
+    { name = "pyomo", specifier = ">=6.10.1" },
+    { name = "reaktoro-pse", marker = "extra == 'reaktoro'", specifier = "==0.4.0" },
+    { name = "watertap", marker = "extra == 'watertap'", specifier = "==1.8.0" },
 ]
+provides-extras = ["prommis", "reaktoro", "watertap"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "epcsaft-pse", extras = ["prommis", "reaktoro", "watertap"] },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },

@@ -12,15 +12,17 @@ license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 dependencies = [
     "epcsaft",
-    "idaes-pse==2.13.0",
-    "prommis",
-    "pyomo==6.10.1",
-    "reaktoro-pse==0.4.0",
-    "watertap==1.8.0",
+    "idaes-pse>=2.13",
+    "pyomo>=6.10.1",
 ]
 
+[project.optional-dependencies]
+prommis = ["prommis"]
+reaktoro = ["reaktoro-pse==0.4.0"]
+watertap = ["watertap==1.8.0"]
+
 [dependency-groups]
-dev = ["mypy", "pytest", "ruff"]
+dev = ["epcsaft-pse[prommis,reaktoro,watertap]", "mypy", "pytest", "ruff"]
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

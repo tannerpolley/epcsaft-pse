@@ -33,6 +33,7 @@ _MOLAR_FLOW = u.mol / u.s
 class _ReactionPackage:
     reaction_idx: tuple[str | int, ...]
     reaction_stoichiometry: dict[tuple[str | int, str, str], float]
+    element_list: tuple[str, ...] = ()
 
     def build_reaction_block(self, *sets: Any, **kwargs: Any) -> Any:
         def declare(b: Any, *index: Any) -> None:
@@ -234,6 +235,23 @@ class ContactorEquilibrium:
         return {index: stage.equilibrium.audit() for index, stage in self.stages.items()}
 
 
+def _stage_specification(spec: Any, t: Any, e: Any, units: Any) -> Any:
+    if isinstance(spec, Mapping) or getattr(spec, "is_indexed", lambda: False)():
+        spec = spec[t, e]
+    return spec * units if check_units_equivalent(spec, u.dimensionless) else spec
+
+
+def _bind_stage_state(stage: Any, name: str, outlet: Any, attr: str, spec: Any) -> Any:
+    state = getattr(outlet, attr, None)
+    if state is None:
+        return spec
+    converted = u.convert(spec, u.get_units(state))
+    if state.is_variable_type():
+        state.set_value(converted)
+    stage.add_component(name, Constraint(expr=state == converted))
+    return state
+
+
 def adapt_mscontactor(
     unit: Any,
     *,
@@ -241,6 +259,7 @@ def adapt_mscontactor(
     problem: eq.Problem,
     temperature: Any,
     identity_component: str,
+    pressure: Any = None,
     reaction_keys: Mapping[str | int, str] | None = None,
     aqueous: str = "aqueous",
     organic: str = "organic",
@@ -249,17 +268,24 @@ def adapt_mscontactor(
     counter_ion: str | None = None,
     **options: Any,
 ) -> ContactorEquilibrium:
-    """Attach isothermal equilibrium stages to an initialized steady-state MSContactor.
+    """Attach equilibrium stages to an initialized MSContactor or PrOMMiS SolventExtraction.
 
     Stream names identify Engine phases unless mapped explicitly by engine_phases. Each package supplies one
-    distinct phase, molar material-flow terms, temperature and pressure. Component
-    aliases (flowsheet to Engine) apply to both streams. Use flowsheet names for keys.
-    Supply temperature in K or with units, scalar or indexed by (time, element).
+    distinct phase and molar material-flow terms. Component aliases (flowsheet to Engine) apply to both
+    streams. Use flowsheet names for keys. Supply temperature in K and, when both streams disable pressure
+    balances, pressure in Pa. Both specifications accept units and can be scalar or indexed by (time, element).
     Initialize feed, interior and side states before calling. Each native record
     uses one second of the incoming flows, including side streams.
     """
     if other := options.keys() - {"derivatives", "warm_start", "minimum_gap", "continuation", "charge_tolerance"}:
         raise ValueError(f"Unsupported MSContactor equilibrium options: {sorted(other)}")
+    if hasattr(unit, "mscontactor"):
+        distribution = getattr(unit, "distribution_extent_constraint", None)
+        if distribution is not None and distribution.active and any(row.active for row in distribution.values()):
+            raise ValueError(
+                "Deactivate distribution_extent_constraint: ePC-SAFT equilibrium replaces fixed distribution coefficients"
+            )
+        unit = unit.mscontactor
     streams = (aqueous, organic)
     if aqueous == organic or set(unit.streams) != set(streams):
         raise ValueError("Specify distinct aqueous and organic MSContactor streams")
@@ -276,6 +302,15 @@ def adapt_mscontactor(
     names = dict(species) if species is not None else {j: j for j in model.component_ids}
     if len(names) != len(model.component_ids) or set(names.values()) != set(model.component_ids):
         raise ValueError("Map flowsheet components one-to-one onto Engine species")
+    aqueous_config = unit.config.streams[aqueous]
+    if not aqueous_config.has_feed:
+        raise ValueError("Require an aqueous feed")
+    if unit.config.streams[organic].has_pressure_balance:
+        raise ValueError("Require no organic pressure balance")
+    if aqueous_config.has_pressure_balance and pressure is not None:
+        raise ValueError("Omit pressure when the aqueous stream uses has_pressure_balance=True")
+    if not aqueous_config.has_pressure_balance and pressure is None:
+        raise ValueError("Supply pressure when both streams use has_pressure_balance=False")
     phases = {}
     all_components: set[str] = set()
     for s in streams:
@@ -283,8 +318,6 @@ def adapt_mscontactor(
         states = getattr(unit, s)
         if cfg.has_energy_balance:
             raise ValueError(f"{s} requires has_energy_balance=False for isothermal equilibrium")
-        if cfg.has_pressure_balance != (s == aqueous) or (s == aqueous and not cfg.has_feed):
-            raise ValueError("Require an aqueous feed and pressure balance, and no organic pressure balance")
         if cfg.reaction_package is not None or states.has_inherent_reactions:
             raise ValueError(f"{s} carries stream reactions; equilibrium owns all reactions")
         js = set(states.component_list)
@@ -316,34 +349,29 @@ def adapt_mscontactor(
     time = unit.flowsheet().time
     stages = Block(time, unit.elements, concrete=True)
     order = list(unit.elements)
-    if unit.config.streams[aqueous].flow_direction == FlowDirection.backward:
+    if aqueous_config.flow_direction == FlowDirection.backward:
         order.reverse()
     for t, e in product(time, order):
         stage = stages[t, e]
         states = {s: _get_state_blocks(unit, t, e, s) for s in streams}
         aq_in, aq_out, _ = states[aqueous]
         org_out = states[organic][1]
-        t_spec = (
-            temperature[t, e]
-            if (isinstance(temperature, Mapping) or getattr(temperature, "is_indexed", lambda: False)())
-            else temperature
+        stage_t = _bind_stage_state(
+            stage, "temperature_specification", aq_out, "temperature", _stage_specification(temperature, t, e, u.K)
         )
-        if check_units_equivalent(t_spec, u.dimensionless):
-            t_spec = t_spec * u.K
-        t_spec = u.convert(t_spec, u.get_units(aq_out.temperature))
-        p_in = aq_in.pressure
-        if unit.config.streams[aqueous].has_pressure_change:
-            dp = getattr(unit, aqueous + "_deltaP")[t, e]
-            p_in = p_in + u.convert(dp, u.get_units(p_in))
-        aq_out.pressure.set_value(u.convert(p_in, u.get_units(aq_out.pressure)))
-        aq_out.temperature.set_value(t_spec)
-        org_t = u.convert(aq_out.temperature, u.get_units(org_out.temperature))
-        org_p = u.convert(aq_out.pressure, u.get_units(org_out.pressure))
-        org_out.temperature.set_value(org_t)
-        org_out.pressure.set_value(org_p)
-        stage.temperature_specification = Constraint(expr=aq_out.temperature == t_spec)
-        stage.equal_temperature = Constraint(expr=org_out.temperature == org_t)
-        stage.equal_pressure = Constraint(expr=org_out.pressure == org_p)
+        if aqueous_config.has_pressure_balance:
+            p_in = aq_in.pressure
+            if aqueous_config.has_pressure_change:
+                dp = getattr(unit, aqueous + "_deltaP")[t, e]
+                p_in = p_in + u.convert(dp, u.get_units(p_in))
+            aq_out.pressure.set_value(u.convert(p_in, u.get_units(aq_out.pressure)))
+            stage_p = aq_out.pressure
+        else:
+            stage_p = _bind_stage_state(
+                stage, "pressure_specification", aq_out, "pressure", _stage_specification(pressure, t, e, u.Pa)
+            )
+        _bind_stage_state(stage, "equal_temperature", org_out, "temperature", stage_t)
+        _bind_stage_state(stage, "equal_pressure", org_out, "pressure", stage_p)
 
         feed = dict.fromkeys(names, 0 * _MOLAR_FLOW)
         outlets = {}
@@ -362,7 +390,7 @@ def adapt_mscontactor(
             composition=feed,
             counter_ion=counter_ion,
             identity_component=identity_component,
-            state={"temperature": aq_out.temperature, "pressure": aq_out.pressure},
+            state={"temperature": stage_t, "pressure": stage_p},
             outputs={("phase_comp_amount", (native_phase[s], j)): outlets[s, j] for s, j in imposed},
             conserved_outlets={
                 (native_phase[s], j): out for (s, j), out in outlets.items() if (s, j) not in imposed

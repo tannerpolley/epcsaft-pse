@@ -1,7 +1,7 @@
 """Configure cyipopt for the derivative callbacks on a coupled Pyomo model."""
 
 import os
-from inspect import Parameter, signature
+from inspect import Parameter, Signature, signature
 from typing import Any
 
 from epcsaft.idaes import asl_library
@@ -11,9 +11,6 @@ from pyomo.contrib.pynumero.interfaces.external_grey_box import (  # type: ignor
     ExternalGreyBoxModel,
 )
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
-from reaktoro_pse.core.util_classes.cyipopt_solver import (  # type: ignore[import-untyped]
-    get_cyipopt_watertap_solver,
-)
 
 from .block import EpcsaftBlockData
 
@@ -27,13 +24,15 @@ def _supports_hessian(grey: ExternalGreyBoxModel) -> bool:
     )
 
 
-_REAKTORO_OPTIONS = signature(get_cyipopt_watertap_solver)
+def _reaktoro_solver() -> Any:
+    from reaktoro_pse.core.util_classes.cyipopt_solver import (  # type: ignore[import-untyped]
+        get_cyipopt_watertap_solver,
+    )
+
+    return get_cyipopt_watertap_solver
 
 
-def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
-    """Select the Hessian mode from active EpcsaftBlocks, defaulting to exact without one."""
-    # Binding without applying defaults distinguishes an explicit False from omission.
-    options = _REAKTORO_OPTIONS.bind(*args, **kwargs).arguments
+def _configure_coupled_solver(model: Any, factory: Any, options: dict[str, Any]) -> Any:
     limited_memory = options.get("limited_memory")
     active_grey_boxes = list(model.component_data_objects(ExternalGreyBoxBlock, active=True))
     if active_grey_boxes:
@@ -63,7 +62,7 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
         limited_memory = required
         options["limited_memory"] = required
 
-    solver = get_cyipopt_watertap_solver(**options)
+    solver = factory(**options)
     if limited_memory is not None:
         mode = "limited-memory" if limited_memory else "exact"
         if solver.options.get("hessian_approximation", "exact") != mode:
@@ -91,7 +90,21 @@ def get_coupled_cyipopt_solver(model: Any, *args: Any, **kwargs: Any) -> Any:
     return solver
 
 
-# Expose the same positional and keyword options as the installed upstream helper.
-get_coupled_cyipopt_solver.__signature__ = _REAKTORO_OPTIONS.replace(  # type: ignore[attr-defined]
-    parameters=[Parameter("model", Parameter.POSITIONAL_OR_KEYWORD), *_REAKTORO_OPTIONS.parameters.values()]
-)
+class _CoupledCyipoptSolver:
+    """Select the Hessian mode from active EpcsaftBlocks, defaulting to exact without one."""
+
+    @property
+    def __signature__(self) -> Signature:
+        upstream = signature(_reaktoro_solver())
+        return upstream.replace(
+            parameters=[Parameter("model", Parameter.POSITIONAL_OR_KEYWORD), *upstream.parameters.values()]
+        )
+
+    def __call__(self, model: Any, *args: Any, **kwargs: Any) -> Any:
+        factory = _reaktoro_solver()
+        # Binding without applying defaults distinguishes an explicit False from omission.
+        options = signature(factory).bind(*args, **kwargs).arguments
+        return _configure_coupled_solver(model, factory, options)
+
+
+get_coupled_cyipopt_solver = _CoupledCyipoptSolver()
