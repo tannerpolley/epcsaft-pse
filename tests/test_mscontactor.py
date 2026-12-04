@@ -256,11 +256,12 @@ def test_prommis_solvent_extraction(with_state: bool, monkeypatch: pytest.Monkey
     case, m = prommis_extraction()
     extraction = m.fs.extraction
     unit = extraction.mscontactor
-    pressure = case.problem.P
+    pressure = 1.2e5
+    assert pressure != case.problem.P
     pressure_spec: Any = pressure
     if not with_state:
-        m.fs.pressure = p.Var(m.fs.time, unit.elements, initialize=1, units=u.bar)
-        m.fs.pressure_specification = p.Constraint(expr=m.fs.pressure[0, 1] == 1 * u.bar)
+        m.fs.pressure = p.Var(m.fs.time, unit.elements, initialize=1.2, units=u.bar)
+        m.fs.pressure_specification = p.Constraint(expr=m.fs.pressure[0, 1] == 1.2 * u.bar)
         pressure_spec = m.fs.pressure
     assert not unit.config.streams[AQ].has_pressure_balance
     assert not unit.config.streams[ORG].has_pressure_balance
@@ -279,8 +280,20 @@ def test_prommis_solvent_extraction(with_state: bool, monkeypatch: pytest.Monkey
     result = solver.solve(m)
     assert result.solver.termination_condition == p.TerminationCondition.optimal, result.solver
 
-    expected = eq.solve_equilibrium(case.model, case.problem)
+    baseline = eq.solve_equilibrium(case.model, case.problem)
+    assert baseline.success, baseline.message
+    replay_problem = eq.Problem(
+        T=case.problem.T,
+        P=pressure,
+        feed=case.problem.feed,
+        row_tolerance=case.problem.row_tolerance,
+        reactions=case.problem.reactions,
+        neutral_reference=case.problem.neutral_reference,
+        phases=case.problem.phases,
+    )
+    expected = eq.solve_equilibrium(case.model, replay_problem)
     assert expected.success, expected.message
+    max_baseline_shift = 0.0
     for i, s in enumerate((AQ, ORG)):
         state = getattr(unit, s)[0, 1]
         if with_state:
@@ -289,8 +302,14 @@ def test_prommis_solvent_extraction(with_state: bool, monkeypatch: pytest.Monkey
         else:
             assert not hasattr(state, "temperature") and not hasattr(state, "pressure")
         x = dict(zip(D1, expected.phase_mole_fractions(i), strict=True))
+        x_base = dict(zip(D1, baseline.phase_mole_fractions(i), strict=True))
         for j in state.component_list:
-            assert p.value(state.flow[j]) == pytest.approx(expected.amounts[i] * x[j], rel=1e-6, abs=0)
+            expected_flow = expected.amounts[i] * x[j]
+            baseline_flow = baseline.amounts[i] * x_base[j]
+            assert p.value(state.flow[j]) == pytest.approx(expected_flow, rel=1e-6, abs=0)
+            if expected_flow:
+                max_baseline_shift = max(max_baseline_shift, abs(expected_flow - baseline_flow) / expected_flow)
+    assert max_baseline_shift > 1e-5
     audit = stages.audit()[0, 1]
     assert audit["cold"]["status"] == "same" and audit["charge"]["status"] == "passed"
     assert len(audit["conserved_outlets"]) == 5
