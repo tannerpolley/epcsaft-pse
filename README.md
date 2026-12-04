@@ -7,9 +7,18 @@ owns all thermodynamic equations, property and equilibrium calculations, and
 their derivatives. Applications own their chemistry, parameter adoption and
 process models.
 
-The package is licensed under [GNU GPLv3](LICENSE). The current Engine pin
-requires CPython 3.13 on Linux x86-64 with glibc 2.39 or newer
-(`manylinux_2_39`).
+The package is licensed under [GNU GPLv3](LICENSE). Install the Engine
+with Conda and the interface with pip on Linux (`linux-64`) or Windows
+(`win-64`).
+
+```sh
+conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.0
+conda activate epcsaft
+pip install epcsaft-pse==0.2.0
+```
+
+Development and CI pin the Engine 0.2.0 wheel for CPython 3.13 on Linux x86-64
+with glibc 2.39 or newer (`manylinux_2_39`).
 
 ## Homogeneous pressure properties
 
@@ -310,9 +319,8 @@ Reaktoro, and native ePC-SAFT.
 
 ## Access
 
-Outside users should wait for the next public ePC-SAFT Engine release
-containing commit `a30fb90db7e4000efd99affc01570f878714ae40`. The current pin
-uses a private release in `tannerpolley/epcsaft-dev`. GitHub withholds its
+The development and CI wheel pin uses a private release in
+`tannerpolley/epcsaft-dev`. GitHub withholds its
 download secret from fork pull requests, so a maintainer runs the full CI
 job from a branch in this repository for those contributions.
 

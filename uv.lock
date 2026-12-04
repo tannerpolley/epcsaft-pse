@@ -63,10 +63,10 @@ wheels = [
 
 [[package]]
 name = "epcsaft"
-version = "0.1.2"
-source = { path = "build/engine-wheels/main-a30fb90db7e4000efd99affc01570f878714ae40/epcsaft-0.1.2-cp313-cp313-manylinux_2_39_x86_64.whl" }
+version = "0.2.0"
+source = { path = "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl" }
 wheels = [
-    { filename = "epcsaft-0.1.2-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:a31ee478b29bc86f45e345d9b9c0c252004e997b84d8dd191c047b56609d9a77" },
+    { filename = "epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:211b37e30d67cb87f6b08ec0c64622a9f5bfb6690385d5a5bddaa298e396b5dc" },
 ]
 
 [package.metadata]
@@ -78,7 +78,7 @@ provides-extras = ["idaes"]
 
 [[package]]
 name = "epcsaft-pse"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "epcsaft" },
@@ -107,7 +107,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "epcsaft", path = "build/engine-wheels/main-a30fb90db7e4000efd99affc01570f878714ae40/epcsaft-0.1.2-cp313-cp313-manylinux_2_39_x86_64.whl" },
+    { name = "epcsaft", path = "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl" },
     { name = "idaes-pse", specifier = ">=2.13" },
     { name = "prommis", marker = "extra == 'prommis'", git = "https://github.com/prommis/prommis.git?rev=68c88dba2b03b39357995b5c53d04337be66a6bd" },
     { name = "pyomo", specifier = ">=6.10.1" },
