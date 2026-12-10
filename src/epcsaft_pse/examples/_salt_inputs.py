@@ -26,8 +26,8 @@ def _local_wheel_dir() -> Path | None:
 def engine_source_root() -> Path:
     """Return the Engine source tree that holds packets and reference inputs.
 
-    ``EPCSAFT_SOURCE_DIR`` names a checkout or extracted sdist; otherwise
-    a local wheel pin's directory is used.
+    ``EPCSAFT_SOURCE_DIR`` names an epcsaft checkout or extracted GitHub
+    release archive; otherwise a local wheel pin's directory is used.
     """
     if root := os.environ.get("EPCSAFT_SOURCE_DIR"):
         return Path(root)
@@ -35,7 +35,8 @@ def engine_source_root() -> Path:
         return root_dir
     raise FileNotFoundError(
         "The installed Engine has no local source files; set EPCSAFT_SOURCE_DIR "
-        "to an epcsaft checkout or extracted sdist at the installed version."
+        "to an epcsaft checkout or extracted GitHub release archive "
+        "(tannerpolley/epcsaft v<version> release) at the installed version."
     )
 
 
