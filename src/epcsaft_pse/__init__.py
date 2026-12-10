@@ -14,8 +14,10 @@ from .properties import MAX_NACL_MOL_KG as MAX_NACL_MOL_KG
 from .properties import (
     ConservedEquilibriumParameterBlock as ConservedEquilibriumParameterBlock,
 )
+from .properties import EnthalpyBasisError as EnthalpyBasisError
 from .properties import SaturationBranchError as SaturationBranchError
 from .properties import carbonation_sle as carbonation_sle
+from .properties import check_enthalpy_consumers as check_enthalpy_consumers
 from .properties import check_salt_domain as check_salt_domain
 from .properties import check_saturation_branch as check_saturation_branch
 from .properties import salt_coordinate as salt_coordinate
