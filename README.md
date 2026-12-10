@@ -62,6 +62,53 @@ Select derivatives="first_order" for a limited-memory solve. initialize() sets
 the output values and scales. update_scaling() refreshes scales after a state
 change, and audit() reports the density-root and charge checks.
 
+### Aqueous activities
+
+A liquid block with one neutral solvent (water, or the configured solvent) and
+only ionic solutes also reports molality-scale activities. The reference is
+the ion at infinite dilution in the pure solvent at (T, P° = 1e5 Pa):
+
+- ln_activity_coefficient[i] = ln φ_i(T, P, x) − ln φ_i^∞(T, P°) + ln x_w + ln(P/P°)
+- ln_activity[i] = ln γ_i + ln(m_i / 1 mol/kg), with m_i = n_i/(n_w M_w) and M_w
+  from the Engine record; activity[i] = exp(ln_activity[i])
+- ln_mean_activity_coefficient[(cation, anion)] = (ν₊ ln γ₊ + ν₋ ln γ₋)/ν, with
+  the formula counts taken from the charges
+- ln_activity_ratio[(i, j)] = ln a_i − ln a_j
+
+```python
+m.brine = EpcsaftBlock(
+    ...,  # as above, with Li_+ added and a fixed temperature
+    outputs={
+        ("ln_mean_activity_coefficient", ("Na_+", "Cl_-")): None,
+        ("activity", "Na_+"): None,
+        ("ln_activity_ratio", ("Li_+", "Na_+")): None,
+    },
+)
+```
+
+γ_i → 1 as m → 0 only at P°. Away from P° the dilute limit is
+ln φ_i^∞(T, P) − ln φ_i^∞(T, P°) + ln(P/P°), so a_i is a fugacity ratio to a
+fixed reference and pressure can be a free variable with exact derivatives.
+Single-ion values carry the Engine's single-ion convention. Only neutral
+combinations, such as γ± and ratios of ions with the same charge, are free of it.
+At P° the mean coefficient equals the Engine's
+`Reference.activity(...).mean_ionic_log_molality_scale`. The log outputs scale at
+1 and activity at 1/|a|.
+
+The Engine evaluates ln φ_i^∞ as a value without temperature derivatives (Engine
+gap G1, tannerpolley/epcsaft#516). The block therefore freezes it at build into
+the mutable Params ln_activity_reference, evaluated at activity_temperature,
+which it takes from the state temperature. The temperature must be fixed at
+build. The activity rows evaluate the mixture at the same activity_temperature.
+After changing the fixed temperature, call `m.brine.refresh_activity_reference()`,
+or `refresh_activity_references(m)` for every such block below `m`. These are
+the only calls that write the reference. `check_activity_reference(m)`,
+initialize(), update_scaling() and the solver from `get_coupled_cyipopt_solver`
+only read it. They raise `ActivityReferenceError` when the temperature is
+unfixed or differs from activity_temperature by more than 1e-12·T. A raw
+`SolverFactory` solve does not run this check, so call
+`check_activity_reference(m)` before it.
+
 ## Declared phase equilibrium
 
 Use an Engine equilibrium Problem to declare the phase names, species supports,
@@ -170,7 +217,7 @@ Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
 Import the helper from `epcsaft_pse`. It accepts the solver options of
 reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
 1e-8. It preserves positive ion bounds and disables Ipopt’s acceptable-level
-termination.
+termination. Its solve first runs the read-only check_activity_reference(m).
 
 Use the same derivative order for every active EpcsaftBlock. The helper selects
 exact Hessians for `derivatives="exact"` and limited-memory for

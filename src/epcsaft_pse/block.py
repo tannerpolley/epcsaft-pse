@@ -2,6 +2,7 @@
 
 import logging
 import math
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from epcsaft import GAS_CONSTANT_J_PER_MOL_K, DensityBranch, Mixture
@@ -13,12 +14,14 @@ from epcsaft.idaes import (
 from idaes.core import ProcessBlock, ProcessBlockData, declare_process_block_class  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
 from pyomo.environ import (  # type: ignore[import-untyped]
     Any as AnyIndex,
 )
 from pyomo.environ import (
     Block,
     Constraint,
+    Param,
     Var,
     exp,
     log,
@@ -46,8 +49,54 @@ _OUTPUT_UNITS = {
     "water_activity": u.dimensionless,
     "ln_water_activity": u.dimensionless,
     "osmotic_pressure": u.Pa,
+    "ln_activity_coefficient": u.dimensionless,
+    "ln_activity": u.dimensionless,
+    "activity": u.dimensionless,
+    "ln_mean_activity_coefficient": u.dimensionless,
+    "ln_activity_ratio": u.dimensionless,
 }
-_LOG_OUTPUTS = {"ln_fugacity_coefficient", "ln_water_activity", "saturation_index"}
+_ACTIVITY_OUTPUTS = {
+    "ln_activity_coefficient",
+    "ln_activity",
+    "activity",
+    "ln_mean_activity_coefficient",
+    "ln_activity_ratio",
+}
+_LOG_OUTPUTS = {"ln_fugacity_coefficient", "ln_water_activity", "saturation_index"} | (
+    _ACTIVITY_OUTPUTS - {"activity"}
+)
+STANDARD_PRESSURE = 1e5  # Pa, the fixed activity standard pressure P°
+_G1 = (
+    "The Engine ionic reference ln φ_i^∞ is value-only, so the activity temperature cannot be live "
+    "(Engine gap G1, tannerpolley/epcsaft#516)."
+)
+
+
+class ActivityReferenceError(RuntimeError):
+    """The frozen ionic activity reference no longer matches the fixed state temperature."""
+
+
+def _stoichiometry(z_first: int, z_second: int) -> tuple[int, int]:
+    g = math.gcd(z_first, z_second)
+    return abs(z_second) // g, abs(z_first) // g
+
+
+def _activity_blocks(block: Any, active: bool | None) -> Iterator["EpcsaftBlockData"]:
+    for b in block.block_data_objects(active=active, descend_into=True):
+        if isinstance(b, EpcsaftBlockData) and b._activity_ions:
+            yield b
+
+
+def check_activity_reference(model: Any) -> None:
+    """Raise ActivityReferenceError if an active block's activity reference is stale. Read-only."""
+    for b in _activity_blocks(model, active=True):
+        b._check_activity_reference()
+
+
+def refresh_activity_references(block_or_model: Any) -> None:
+    """Call refresh_activity_reference() on every EpcsaftBlock with activity outputs below the argument."""
+    for b in _activity_blocks(block_or_model, active=None):
+        b.refresh_activity_reference()
 
 
 @declare_process_block_class("EpcsaftBlock")
@@ -119,6 +168,7 @@ class EpcsaftBlockData(ProcessBlockData):
         self._state = (magnitude(cfg.state["temperature"], u.K), magnitude(cfg.state["pressure"], u.Pa))
         self._composition, floor_variables = map_composition(cfg.model, cfg)
         self._equilibrium = None
+        self._activity_ions: tuple[str, ...] = ()
         if cfg.mode == "equilibrium":
             self._equilibrium = EquilibriumRows(self, self._composition, self._state)
             units = EQUILIBRIUM_UNITS
@@ -180,9 +230,10 @@ class EpcsaftBlockData(ProcessBlockData):
         if len(self._solid_indices) != len(cfg.solids):
             raise ValueError("Solid names must be unique")
 
-    def _row(self, row: int, weights: tuple[Any, ...]) -> Any:
+    def _row(self, row: int, weights: tuple[Any, ...], temperature: Any = None) -> Any:
         return self.pressure_property(
-            *self._state,
+            self._state[0] if temperature is None else temperature,
+            self._state[1],
             *weights,
             *self.config.model.active_parameter_values,
             self._record,
@@ -190,7 +241,9 @@ class EpcsaftBlockData(ProcessBlockData):
             "0" if self.config.phase == "liquid" else "1",
         )
 
-    def _property(self, name: str, index: str | None) -> Any:
+    def _property(self, name: str, index: Any) -> Any:
+        if name in _ACTIVITY_OUTPUTS:
+            return self._activity(name, index)
         comp = self._composition
         weights = tuple(comp.weights.values())
         if name == "ln_fugacity_coefficient":
@@ -226,7 +279,129 @@ class EpcsaftBlockData(ProcessBlockData):
             return exp(ln_aw)
         return -GAS_CONSTANT_J_PER_MOL_K * self._state[0] * self._row(0, pure) * ln_aw
 
+    def _temperature_fixed(self) -> bool:
+        return not any(True for _ in identify_variables(self._state[0], include_fixed=False))
+
+    def _declare_activity_reference(self) -> None:
+        cfg = self.config
+        comp = self._composition
+        ids = cfg.model.component_ids
+        solvent = cfg.solvent if cfg.solvent is not None else next(
+            (k for k, j in zip(comp.keys, ids, strict=True) if j == "water"), None
+        )
+        ions = tuple(k for k in comp.keys if k != solvent)
+        charges = [comp.charges[k] for k in ions]
+        if (
+            cfg.phase != "liquid"
+            or solvent not in comp.keys
+            or comp.charges[solvent]
+            or not all(charges)
+            or not any(z > 0 for z in charges)
+            or not any(z < 0 for z in charges)
+        ):
+            raise ValueError(
+                "Activity outputs require a liquid with one neutral solvent and only cation and anion solutes"
+            )
+        mw = cfg.model.parameters.molar_masses[comp.keys.index(solvent)]
+        if mw <= 0:
+            raise ValueError(f"Solvent {solvent} requires an Engine molar mass for molality")
+        if not self._temperature_fixed():
+            raise ActivityReferenceError(f"{self.name}: activity outputs require a fixed temperature. {_G1}")
+        self._activity_solvent, self._activity_ions, self._solvent_molar_mass = solvent, ions, mw
+        self.activity_temperature = Param(
+            mutable=True, initialize=value(self._state[0]), doc="Temperature of the ionic reference, K"
+        )
+        self.ln_activity_reference = Param(
+            ions, mutable=True, initialize=0.0, doc="ln φ_i^∞ at (activity_temperature, P°)"
+        )
+        self._write_activity_reference()
+
+    def _write_activity_reference(self) -> None:
+        # The only writer of activity_temperature and ln_activity_reference.
+        comp = self._composition
+        ids = dict(zip(comp.keys, self.config.model.component_ids, strict=True))
+        temperature = value(self._state[0])
+        fractions = [1.0 if k == self._activity_solvent else 0.0 for k in comp.keys]
+        cation = next(k for k in self._activity_ions if comp.charges[k] > 0)
+        anion = next(k for k in self._activity_ions if comp.charges[k] < 0)
+        # The infinite-dilution limit of one ion does not depend on its partner.
+        for ion in self._activity_ions:
+            pair = (ion, anion if comp.charges[ion] > 0 else cation)
+            reference = self.config.model.reference(
+                temperature,
+                STANDARD_PRESSURE,
+                solvent_fractions=fractions,
+                ions=(ids[pair[0]], ids[pair[1]]),
+                stoichiometry=_stoichiometry(comp.charges[pair[0]], comp.charges[pair[1]]),
+            )
+            self.ln_activity_reference[ion] = reference.log_fugacity[0]
+        self.activity_temperature = temperature
+
+    def refresh_activity_reference(self) -> None:
+        """Re-evaluate ln φ_i^∞(T, P°) at the current fixed temperature and set activity_temperature = T."""
+        if not self._activity_ions:
+            raise ValueError(f"{self.name} has no activity outputs")
+        if not self._temperature_fixed():
+            raise ActivityReferenceError(
+                f"{self.name}: refresh_activity_reference requires a fixed temperature. {_G1}"
+            )
+        self._write_activity_reference()
+
+    def _check_activity_reference(self) -> None:
+        if not self._activity_ions:
+            return
+        if not self._temperature_fixed():
+            raise ActivityReferenceError(
+                f"{self.name}: activity outputs require a fixed temperature. {_G1} Fix it, then call "
+                "refresh_activity_reference()."
+            )
+        temperature = value(self._state[0])
+        frozen = value(self.activity_temperature)
+        if abs(temperature - frozen) > 1e-12 * abs(temperature):
+            raise ActivityReferenceError(
+                f"{self.name}: temperature {temperature} K differs from activity_temperature {frozen} K. "
+                f"{_G1} Call refresh_activity_reference() after changing the fixed temperature."
+            )
+
+    def _ln_gamma(self, ion: str) -> Any:
+        comp = self._composition
+        weights = tuple(comp.weights.values())
+        return (
+            self._row(2 + comp.keys.index(ion), weights, self.activity_temperature)
+            - self.ln_activity_reference[ion]
+            + log(comp.weights[self._activity_solvent] / sum(weights))
+            + log(self._state[1] / STANDARD_PRESSURE)
+        )
+
+    def _ln_activity(self, ion: str) -> Any:
+        weights = self._composition.weights
+        molality = weights[ion] / (weights[self._activity_solvent] * self._solvent_molar_mass)
+        return self._ln_gamma(ion) + log(molality)
+
+    def _activity(self, name: str, index: Any) -> Any:
+        if not self._activity_ions:
+            self._declare_activity_reference()
+        ions = self._activity_ions
+        single = name in ("ln_activity_coefficient", "ln_activity", "activity")
+        pair = (index,) if single else tuple(index) if isinstance(index, tuple) else ()
+        if len(pair) != (1 if single else 2) or any(i not in ions for i in pair):
+            raise ValueError(f"{name} index {index!r} must name {'an ion' if single else 'two ions'} of {ions}")
+        if name == "ln_activity_ratio":
+            return self._ln_activity(pair[0]) - self._ln_activity(pair[1])
+        if name == "ln_mean_activity_coefficient":
+            cation, anion = pair
+            charges = self._composition.charges
+            if not charges[cation] > 0 > charges[anion]:
+                raise ValueError(f"{name} index {index!r} must be (cation, anion)")
+            nu_c, nu_a = _stoichiometry(charges[cation], charges[anion])
+            return (nu_c * self._ln_gamma(cation) + nu_a * self._ln_gamma(anion)) / (nu_c + nu_a)
+        if name == "ln_activity_coefficient":
+            return self._ln_gamma(index)
+        ln_a = self._ln_activity(index)
+        return ln_a if name == "ln_activity" else exp(ln_a)
+
     def initialize(self) -> None:
+        self._check_activity_reference()
         comp = self._composition
         if comp.counter_ion is not None:
             eliminated = value(comp.weights[comp.counter_ion])
@@ -264,6 +439,7 @@ class EpcsaftBlockData(ProcessBlockData):
 
     def update_scaling(self) -> None:
         """Refresh the scales at the current state, preserving caller-supplied factors."""
+        self._check_activity_reference()
         for key, expr in self._expressions.items():
             self._scale(key, value(expr))
 
