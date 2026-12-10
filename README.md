@@ -12,9 +12,9 @@ with Conda and the interface with pip on Linux (`linux-64`) or Windows
 (`win-64`).
 
 ```sh
-conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.0
+conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.2
 conda activate epcsaft
-pip install epcsaft-pse==0.2.0
+pip install epcsaft-pse==0.3.0
 ```
 
 Development and CI pin the public Engine 0.2.2 release wheel for CPython 3.13 on Linux x86-64
