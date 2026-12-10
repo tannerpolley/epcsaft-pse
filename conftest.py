@@ -22,7 +22,8 @@ class FailOnSkip:
         self.skipped |= report.skipped
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        self.skipped |= report.skipped
+        # A strict expected failure (the other IDAES target's feature) ran and failed as declared.
+        self.skipped |= report.skipped and not hasattr(report, "wasxfail")
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         if not self.skipped:

@@ -10,6 +10,14 @@ permissions:
 
 jobs:
   full-dependency:
+    # Released IDAES 2.13.0 runs the 2.13 fallbacks; the pinned phase-routing build
+    # (tannerpolley/idaes-pse ebea0f54, "validate flash phase outlet names") adds
+    # Flash(phase_outlet_map=...). Each marks the other's tests xfail(strict=True).
+    strategy:
+      fail-fast: false
+      matrix:
+        idaes: ["2.13.0", "ebea0f5442c8339d2732a30cf125d43329e43f08"]
+    name: full-dependency (IDAES ${{ matrix.idaes }})
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -44,6 +52,14 @@ jobs:
           uv sync --locked
           .venv/bin/idaes get-extensions
           .venv/bin/python -c 'import cyipopt, reaktoro; from reaktoro_pse.reaktoro_block import ReaktoroBlock'
+      - name: Install the pinned phase-routing IDAES
+        if: matrix.idaes != '2.13.0'
+        run: uv pip install --python .venv/bin/python --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@${{ matrix.idaes }}"
+      - name: Confirm the IDAES target
+        env:
+          EXPECT_PHASE_OUTLET_MAP: ${{ matrix.idaes != '2.13.0' }}
+        run: |
+          .venv/bin/python -c 'import os; from idaes.models.unit_models.flash import FlashData as F; assert ("phase_outlet_map" in F.CONFIG) == (os.environ["EXPECT_PHASE_OUTLET_MAP"] == "true")'
       - name: Check and test
         run: |
           .venv/bin/ruff check

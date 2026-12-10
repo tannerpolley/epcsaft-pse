@@ -201,6 +201,60 @@ record into branch reuse and requires a post-solve audit. The coupled solver
 stores this record on the block as last_audit. With another solver, call audit()
 after each solve. A failed audit preserves the solved output variables.
 
+## Conserved-inventory property packages
+
+`ConservedEquilibriumParameterBlock` is an IDAES property package whose ports carry
+independent inventories (`flow_mol_comp`, mol/s) and, unless the package fixes
+them, `temperature` (K) and `pressure` (Pa). Configure it with the Engine `model`
+and `problem`, the `inventories` (inventory → {Engine species or solid:
+coefficient}), the ordered `engine_controls`, a signed `feed_matrix` (Engine
+species → one coefficient per control), the `phases` map (Engine phase or solid →
+IDAES phase name) and any `dependent_inventories` (inventory → the one phase that
+carries it). Build checks that every feed-matrix column is electroneutral, that
+each control's inventory reads exactly that column, and that a dependent
+inventory appears in no other phase. With `water_basis=(inventory, kg/mol)` the
+Engine reads controls per kg water and the results are scaled back by the water
+mass.
+
+The parameter block compiles one equilibrium record at its problem feed, where
+every control must be positive, and every state block shares that record. States
+built with `has_phase_equilibrium` bind the Engine's true phase and solid amounts
+to `flow_mol_phase_comp_true` and project them onto `flow_mol_phase_comp`. A
+dependent inventory takes its flow term from its own state variable, so every
+balance row has its own pivot. These states also carry the liquid `dens_mol_liq`
+and `flow_vol_phase`. `set_volume_basis(state)` fixes `vol_mol_liq` for the
+sensible liquid enthalpy of states with a live temperature (4.18 MJ/(m³ K)
+relative to 298.15 K).
+
+`initialize()` refuses a stream whose dependent inventory differs from its
+electroneutral value by more than 1e-10 of the charge scale, and an equilibrium
+state with a control at or below zero (Engine gap G1, tannerpolley/epcsaft#516).
+Build a block without a species to carry it as a structural zero. `audit()`
+reports each charge residual and, on the saturated branch, the Engine audit.
+
+`carbonation_sle(model, solid, temperature=...)` returns these options for the
+Li₂CO₃ carbonation SLE: port inventories H2O, Li, Na, Cl and C, Engine controls
+(H2O, Li, Cl, C) per kg water, and Na⁺ = Cl + 2C − Li as the dependent liquid
+inventory. The package is isothermal, so ports carry flows only. The record is
+anchored at 1.30 mol/kg Li, 1 mol/kg NaCl and 1.15 mol/kg C. A model without
+chloride-anion gives the chloride-free package. Its `initialize()` checks the
+NaCl-equivalent molality with `check_salt_domain`, against `MAX_NACL_MOL_KG` = 6
+mol/kg water (PrOMMiS a2d8904, the last grid point below halite saturation at
+343.15 K).
+
+A package with one liquid and one free solid chooses its branch at
+`initialize()`. If the liquid saturation index of the solid at the state's
+inventories exceeds 1e-8, the solid is free. Otherwise its flow is fixed at
+exactly 0, the liquid equals the inventories through linear rows and no
+equilibrium call remains in the model. `check_saturation_branch(m)` re-evaluates
+the index after a solve with the same threshold and raises `SaturationBranchError`
+if the solved inlet crossed it. The coupled solver runs it after each solve.
+
+The pinned IDAES phase-routing build (tannerpolley/idaes-pse `ebea0f54`) adds
+`Flash(phase_outlet_map=...)`. With released IDAES 2.13.0, use a
+phase-equilibrium control volume and an ideal `phaseFlow` Separator, or the
+PrOMMiS `Precipitator` linked to an equilibrium state.
+
 ## Isothermal MSContactor stages
 
 Use two steady-state molar streams with distinct property-package phases and an
@@ -262,7 +316,8 @@ Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
 Import the helper from `epcsaft_pse`. It accepts the solver options of
 reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
 1e-8. It preserves positive ion bounds and disables Ipopt’s acceptable-level
-termination. Its solve first runs the read-only check_activity_reference(m).
+termination. Its solve first runs the read-only check_activity_reference(m)
+and afterwards the read-only check_saturation_branch(m).
 
 Use the same derivative order for every active EpcsaftBlock. The helper selects
 exact Hessians for `derivatives="exact"` and limited-memory for
@@ -458,6 +513,11 @@ environment, use `uv sync --locked --no-dev --extra prommis` and install the
 IDAES extensions in that environment. IDAES supplies the Ipopt executable and
 the PyNumero ASL library. The CI `optional-extras` job builds that environment
 and one with no extras, then runs `scripts/check_optional_extras.py`.
+
+The full-dependency job also runs on the pinned phase-routing IDAES
+(`uv pip install --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@ebea0f5442c8339d2732a30cf125d43329e43f08"`).
+Tests that need `Flash(phase_outlet_map=...)` are strict expected failures on
+IDAES 2.13.0, so `--fail-on-skip` passes on both.
 
 CI fetches the public release with the workflow's own read-only token, so the
 full job also runs on fork pull requests. Keep the wheel local to the checkout

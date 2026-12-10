@@ -13,6 +13,7 @@ from pyomo.contrib.pynumero.interfaces.external_grey_box import (  # type: ignor
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
 
 from .block import EpcsaftBlockData, check_activity_reference
+from .properties import check_saturation_branch
 
 
 def _supports_hessian(grey: ExternalGreyBoxModel) -> bool:
@@ -82,6 +83,8 @@ def _configure_coupled_solver(model: Any, factory: Any, options: dict[str, Any])
     def checked_solve(blk: Any, *args: Any, **kwargs: Any) -> Any:
         check_activity_reference(blk)
         result = solve(blk, *args, **kwargs)
+        # Read-only: a saturation branch chosen at initialize() must still hold at the solution.
+        check_saturation_branch(blk)
         if warm_start:
             for b in blk.block_data_objects(active=True):
                 if isinstance(b, EpcsaftBlockData) and b.config.warm_start:
