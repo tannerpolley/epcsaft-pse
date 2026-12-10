@@ -1,12 +1,13 @@
 """Pinned packet inputs shared by the property and coupled-solver cases."""
 
+import math
 from typing import Any
 
 import epcsaft as engine
 
 from epcsaft_pse.examples._salt_inputs import NACL, halite_declaration, packet_root
 
-__all__ = ["NACL", "direct", "halite_declaration", "mixture", "packet_root"]
+__all__ = ["NACL", "direct", "halite_declaration", "mixture", "packet_root", "raw_ln_activity"]
 
 
 def mixture(packet: str, names: tuple[str, ...]) -> engine.Mixture:
@@ -30,3 +31,35 @@ def direct(model: engine.Mixture, T: float, P: float, x: Any) -> Any:
             engine.PropertyObservable.LogFugacityCoefficient,
         ],
     )
+
+
+def raw_ln_activity(model: engine.Mixture, T: float, P: float, moles: dict[str, float]) -> dict[str, float]:
+    """Design v3 S3 ln a_i of monovalent ions from the Engine State and Reference alone."""
+    ids = model.component_ids
+    charges = dict(zip(ids, model.parameters.charge_numbers, strict=True))
+    assert set(charges.values()) <= {-1, 0, 1}
+    total = sum(moles.values())
+    x = [moles[j] / total for j in ids]
+    water = ids.index("water")
+    molar_masses = model.parameters.molar_masses
+    assert molar_masses is not None
+    mw = molar_masses[water]
+    ln_phi = model.state(T, P=P, x=x, phase="liquid").log_fugacity_coefficient
+    assert ln_phi is not None
+    partner = {1: next(j for j in ids if charges[j] < 0), -1: next(j for j in ids if charges[j] > 0)}
+    out = {}
+    for i, j in enumerate(ids):
+        if charges[j]:
+            reference = model.reference(
+                T,
+                1e5,
+                solvent_fractions=[float(k == water) for k in range(len(ids))],
+                ions=(j, partner[charges[j]]),
+                stoichiometry=(1, 1),
+            )
+            assert reference.log_fugacity is not None
+            ln_phi_i, ln_phi_dilute = ln_phi[i], reference.log_fugacity[0]
+            assert mw is not None and ln_phi_i is not None and ln_phi_dilute is not None
+            molality = moles[j] / (moles["water"] * mw)
+            out[j] = ln_phi_i - ln_phi_dilute + math.log(x[water] * P / 1e5 * molality)
+    return out

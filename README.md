@@ -109,6 +109,51 @@ unfixed or differs from activity_temperature by more than 1e-12·T. A raw
 `SolverFactory` solve does not run this check, so call
 `check_activity_reference(m)` before it.
 
+### WaterTAP nanofiltration and PrOMMiS ion exchange
+
+`adapt_nanofiltration_dspmde(unit, model=..., species=..., counter_ion=...)`
+(extra `watertap`) replaces the MCAS activity coefficients of a WaterTAP 1.8.0
+`NanofiltrationDSPMDE0D` with Engine activities on its electroneutral states.
+The `locations` are `"bulk"` (feed inlet and retentate), `"interface"` and
+`"permeate"` (permeate side and mixed permeate). The pore entrance and exit are
+not electroneutral, so passing them raises `ValueError`.
+
+- Each adapted MCAS state gets `epcsaft_activity` and the rows
+  `eq_act_coeff_epcsaft[p, j]`: act_coeff·c = a_j·1000 mol/m³. The matching
+  MCAS `eq_act_coeff_phase_comp` rows are deactivated, so each state keeps
+  DOF = 0 in WaterTAP's own state-block initialization, and the unit DOF is
+  unchanged.
+- The pore states keep WaterTAP's Davies or ideal coefficients. In this first
+  slice, each partition equation pairs an Engine activity at the interface or
+  permeate with a WaterTAP coefficient in the pore. The 1000 mol/m³ factor
+  cancels in these ratios.
+- The activities use the fixed feed inlet temperature, through the frozen
+  reference above. No WaterTAP temperature variable is fixed, unfixed or
+  constrained. WaterTAP defines no interface pressure, so the interface states
+  use the inlet pressure, which enters only through the small Poynting term.
+- The adapter wraps `unit.initialize`. The wrapper first runs the read-only
+  `check_activity_reference(unit)` and then calls WaterTAP's own `initialize`.
+  After changing the inlet temperature, call `refresh_activity_references(unit)`.
+- `permittivity=True` sets the MCAS `dielectric_constant` to the Engine's
+  `bulk_relative_permittivity` at the inlet (T, P, x), which is value-only
+  (Engine gap G2). The refresh call above updates it as well. The unit needs its
+  own MCAS parameter block, and the adapter raises if any state outside the unit
+  shares it. `audit()` reports the point used.
+- `detach()` removes everything the adapter built, including MCAS properties it
+  constructed on demand. It reactivates the MCAS rows and restores the bounds,
+  `dielectric_constant` and `initialize`. The model then has WaterTAP's own
+  constraints and values again.
+
+`adapt_ion_exchange(unit, model=..., species=..., counter_ion=..., outputs=...)`
+(extra `prommis`, which also pins WaterTAP 1.8.0 for MCAS) binds the inlet state
+of a PrOMMiS `IonExchangeMultiComp`. It reports a_i, γ± and activity ratios on
+`process_flow.properties_in[t].epcsaft_activity`. The isotherms stay in PrOMMiS.
+Each output row defines only its own variable, so the unit's DOF and solution
+are unchanged. Ions that do not exchange, such as Cl⁻, stay in PrOMMiS's `inert_set`.
+
+`import epcsaft_pse` works without either extra. The adapters then raise
+`ModuleNotFoundError` naming `epcsaft-pse[watertap]` or `epcsaft-pse[prommis]`.
+
 ## Declared phase equilibrium
 
 Use an Engine equilibrium Problem to declare the phase names, species supports,
@@ -411,7 +456,8 @@ inherits them from its Conda interpreter. The default uv dev group installs
 all three extras for the full test suite. For a PrOMMiS and standard Ipopt
 environment, use `uv sync --locked --no-dev --extra prommis` and install the
 IDAES extensions in that environment. IDAES supplies the Ipopt executable and
-the PyNumero ASL library.
+the PyNumero ASL library. The CI `optional-extras` job builds that environment
+and one with no extras, then runs `scripts/check_optional_extras.py`.
 
 CI fetches the public release with the workflow's own read-only token, so the
 full job also runs on fork pull requests. Keep the wheel local to the checkout

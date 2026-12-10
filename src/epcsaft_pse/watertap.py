@@ -1,0 +1,207 @@
+"""Engine activities on the electroneutral states of a WaterTAP DSPM-DE nanofiltration unit (S4a)."""
+
+import importlib
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+from epcsaft import Mixture
+from idaes.core import StateBlockData  # type: ignore[import-untyped]
+from pyomo.common.collections import ComponentMap  # type: ignore[import-untyped]
+from pyomo.environ import Constraint, value  # type: ignore[import-untyped]
+from pyomo.environ import units as u
+
+from .adapters import adapt_mcas
+from .block import ActivityReferenceError, check_activity_reference
+from .composition import elimination_coefficients
+
+_STATES = {
+    "bulk": lambda unit: (unit.feed_side.properties_in, unit.feed_side.properties_out),
+    "interface": lambda unit: (unit.feed_side.properties_interface,),
+    "permeate": lambda unit: (unit.permeate_side, unit.mixed_permeate),
+}
+
+
+def _require(module: str, extra: str) -> Any:
+    try:
+        return importlib.import_module(module)
+    except ModuleNotFoundError as error:
+        raise ModuleNotFoundError(
+            f"{module} is not installed. Install epcsaft-pse[{extra}].", name=error.name
+        ) from error
+
+
+def _inside(block: Any, ancestor: Any) -> bool:
+    while block is not None:
+        if block is ancestor:
+            return True
+        block = block.parent_block()
+    return False
+
+
+class NanofiltrationAdapter:
+    """Engine activity rows on a DSPM-DE unit. Read audit(); call detach() to restore the unit."""
+
+    def __init__(
+        self,
+        unit: Any,
+        model: Mixture,
+        species: Mapping[str, str],
+        counter_ion: str,
+        locations: Iterable[str],
+        permittivity: bool,
+    ) -> None:
+        self.unit = unit
+        self.model = model
+        self.species = dict(species)
+        self.counter_ion = counter_ion
+        self.states: list[Any] = []
+        # (state, its component names before adapting, the names the completed adaptation added)
+        self._built: list[tuple[Any, set[str], list[str]]] = []
+        self._deactivated: list[Any] = []
+        self._bounds = ComponentMap()
+        self._dielectric: float | None = None
+        self.permittivity: dict[str, Any] | None = None
+
+        params = unit.config.property_package
+        if set(self.species) != set(params.component_list):
+            raise ValueError("species must map every MCAS component to an Engine component")
+        if permittivity:
+            for b in unit.model().block_data_objects(descend_into=True):
+                if isinstance(b, StateBlockData) and b.params is params and not _inside(b, unit):
+                    raise ValueError(
+                        f"MCAS parameter block {params.name} is shared with {b.name}. Give the "
+                        "nanofiltration unit a dedicated parameter block to adapt its permittivity."
+                    )
+        try:
+            for location in locations:
+                for indexed in _STATES[location](unit):
+                    for key, state in indexed.items():
+                        self._adapt(state, key[0] if isinstance(key, tuple) else key, location == "interface")
+            if permittivity:
+                self._dielectric = value(params.dielectric_constant)
+                self._refresh_permittivity()
+        except Exception:
+            self._restore()  # a refused adaptation leaves the unit as it was
+            raise
+        if permittivity:
+            unit._epcsaft_refresh = self._refresh_permittivity
+        original = unit.initialize
+
+        def initialize(*args: Any, **kwargs: Any) -> Any:
+            check_activity_reference(unit)  # read-only; raises before any WaterTAP work
+            return original(*args, **kwargs)
+
+        unit.initialize = initialize
+
+    def _adapt(self, state: Any, t: Any, interface: bool) -> None:
+        inlet = self.unit.feed_side.properties_in[t]
+        before = set(state.component_map())
+        added: list[str] = []
+        self._built.append((state, before, added))
+        _ = state.act_coeff_phase_comp  # build on demand; detach() removes what the adapter built
+        ions = list(state.params.solute_set)
+        for var in state.flow_mol_phase_comp.values():
+            self._bounds.setdefault(var, var.lb)
+        state.epcsaft_activity = adapt_mcas(
+            state,
+            model=self.model,
+            species=self.species,
+            counter_ion=self.counter_ion,
+            composition="flow_mol_phase_comp",
+            temperature=inlet.temperature,
+            # WaterTAP defines no interface pressure; the fixed inlet pressure keeps DOF unchanged.
+            pressure=inlet.pressure if interface else None,
+            outputs={("activity", j): None for j in ions},
+        )
+        activity = state.epcsaft_activity.outputs
+        for p in state.phase_list:
+            for j in ions:
+                row = state.eq_act_coeff_phase_comp[p, j]
+                row.deactivate()
+                self._deactivated.append(row)
+        state.eq_act_coeff_epcsaft = Constraint(
+            state.phase_list,
+            ions,
+            rule=lambda b, p, j: b.act_coeff_phase_comp[p, j] * b.conc_mol_phase_comp[p, j]
+            == activity["activity", j] * 1000 * u.mol / u.m**3,
+        )
+        added.extend(n for n in state.component_map() if n not in before)
+        self.states.append(state)
+
+    def _refresh_permittivity(self) -> None:
+        inlet = self.unit.feed_side.properties_in[self.unit.flowsheet().time.first()]
+        if not inlet.temperature.fixed:
+            raise ActivityReferenceError(
+                f"{self.unit.name}: the Engine permittivity is value-only and needs a fixed inlet temperature."
+            )
+        inverse = {j: k for k, j in self.species.items()}
+        flows = {k: value(inlet.flow_mol_phase_comp["Liq", k]) for k in self.species}
+        charges = dict(zip(self.model.component_ids, self.model.parameters.charge_numbers, strict=True))
+        coefficients = elimination_coefficients({k: charges[j] for k, j in self.species.items()}, self.counter_ion)
+        flows[self.counter_ion] = sum(a * flows[k] for k, a in coefficients.items())
+        total = sum(flows.values())
+        x = [flows[inverse[j]] / total for j in self.model.component_ids]
+        T, P = value(inlet.temperature), value(inlet.pressure)
+        permittivity = self.model.state(T, P=P, x=x, phase="liquid").bulk_relative_permittivity
+        self.unit.config.property_package.dielectric_constant.set_value(permittivity)
+        self.permittivity = {
+            "temperature": T,
+            "pressure": P,
+            "x": dict(zip(self.model.component_ids, x, strict=True)),
+            "value": permittivity,
+            "original": self._dielectric,
+        }
+
+    def audit(self) -> dict[str, Any]:
+        return {
+            "states": {s.name: s.epcsaft_activity.audit() for s in self.states},
+            "permittivity": self.permittivity,
+        }
+
+    def detach(self) -> None:
+        """Remove the adapter rows and blocks, reactivate the MCAS rows and restore permittivity and initialize."""
+        del self.unit.initialize
+        self.unit.__dict__.pop("_epcsaft_refresh", None)
+        self._restore()
+
+    def _restore(self) -> None:
+        for row in self._deactivated:
+            row.activate()
+        for state, before, added in reversed(self._built):
+            # A failed adaptation recorded no names; remove what it built before failing.
+            for name in reversed(added or [n for n in state.component_map() if n not in before]):
+                state.del_component(name)
+        for var, lb in self._bounds.items():
+            var.setlb(lb)
+        if self._dielectric is not None:
+            self.unit.config.property_package.dielectric_constant.set_value(self._dielectric)
+        self.states, self._built, self._deactivated, self._bounds = [], [], [], ComponentMap()
+        self.permittivity = None
+
+
+def adapt_nanofiltration_dspmde(
+    unit: Any,
+    *,
+    model: Mixture,
+    species: Mapping[str, str],
+    counter_ion: str,
+    locations: Iterable[str] = ("bulk", "interface", "permeate"),
+    permittivity: bool = False,
+) -> NanofiltrationAdapter:
+    """Replace the MCAS activity coefficients of electroneutral DSPM-DE states with Engine activities.
+
+    In each adapted state, act_coeff·c = a_j·1000 mol/m³ replaces the MCAS row, which is
+    deactivated, so per-state DOF stays 0. The EOS reference uses the fixed feed inlet
+    temperature. Pore states keep WaterTAP's coefficients. `permittivity=True` sets the
+    dedicated MCAS parameter block's dielectric constant to the Engine value at the inlet.
+    """
+    nf = _require("watertap.unit_models.nanofiltration_DSPMDE_0D", "watertap")
+    if not isinstance(unit, nf.NanofiltrationData):
+        raise TypeError("unit must be a WaterTAP NanofiltrationDSPMDE0D")
+    locations = tuple(locations)
+    if unknown := [loc for loc in locations if loc not in _STATES]:
+        raise ValueError(
+            f"Unsupported location(s) {unknown}. Choose from {tuple(_STATES)}; pore states keep "
+            "WaterTAP's activity coefficients."
+        )
+    return NanofiltrationAdapter(unit, model, species, counter_ion, locations, permittivity)
