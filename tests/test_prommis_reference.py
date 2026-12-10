@@ -56,7 +56,12 @@ INTENSIVE_KEYS = frozenset(
 def _assert_within_parity(
     actual: float, expected: float, *, atol: float = 0.0, label: str = ""
 ) -> None:
-    """Enforce Design Revision v3 additive parity: |a - b| <= rtol * |b| + atol."""
+    """Enforce Design Revision v3 exact-zero and additive parity: |a - b| <= rtol * |b| + atol."""
+    if actual == 0.0 or expected == 0.0:
+        assert actual == expected, (
+            f"exact-zero branch violated for {label}: actual={actual!r}, expected={expected!r}"
+        )
+        return
     diff = abs(actual - expected)
     limit = RTOL * abs(expected) + atol
     assert diff <= limit, (
@@ -95,11 +100,6 @@ def _walk_paired_numbers(
         assert a == b, f"bool mismatch at {'.'.join(path)}"
         return 0
     if isinstance(a, (int, float)):
-        if float(b) == 0.0:
-            assert float(a) == 0.0, (
-                f"exact-zero branch violated at {'.'.join(path)}: actual={a!r}, expected=0.0"
-            )
-            return 1
         is_intensive = any(part in INTENSIVE_KEYS for part in path)
         atol = 0.0 if is_intensive else ATOL_PER_FEED * feed_total
         _assert_within_parity(float(a), float(b), atol=atol, label=".".join(path))
@@ -300,10 +300,12 @@ def test_provenance_and_parity_negative_controls() -> None:
         _check_recorded_parity(bad_carb)
 
     bad_zero = deepcopy(REF)
-    bad_zero["results"]["0.2.2"]["reference"]["electrolyte_flash"][
+    nf_flows = bad_zero["results"]["0.2.2"]["reference"]["electrolyte_flash"][
         "native_flash_test_point"
-    ]["flow_mol_phase_comp"]["Vap|Li"] = 5e-9
-    with pytest.raises(AssertionError):
+    ]["flow_mol_phase_comp"]
+    assert nf_flows["Vap|lithium"] == 0.0
+    nf_flows["Vap|lithium"] = 5e-9
+    with pytest.raises(AssertionError, match="exact-zero"):
         _check_recorded_parity(bad_zero)
 
     bad_dens = deepcopy(REF)
@@ -357,3 +359,10 @@ def test_flash_anchor_negative_controls() -> None:
     bad_dens["dens_mol_liq_mol_m3"] *= 0.5
     with pytest.raises(AssertionError):
         _check_flash_anchor(bad_dens)
+
+    bad_live_zero = deepcopy(bic)
+    phase_comp = bad_live_zero["direct_engine_solve_at_anchor"]["phase_component_mol"]
+    assert phase_comp["Vap|lithium-cation"] == 0.0
+    phase_comp["Vap|lithium-cation"] = 5e-9
+    with pytest.raises(AssertionError, match="exact-zero"):
+        _check_flash_anchor(bad_live_zero)
