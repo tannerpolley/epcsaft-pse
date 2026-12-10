@@ -2,12 +2,12 @@
 
 from itertools import product
 from math import log
-from pathlib import Path
 
 import epcsaft as engine
 import pytest
 
 from epcsaft_pse.examples import hybrid_brine as hybrid
+from epcsaft_pse.examples._salt_inputs import packet_root
 
 CASES = tuple(product(("exact", "first_order"), (0.3, 0.6)))
 
@@ -63,8 +63,7 @@ def test_standalone_reaktoro(run: hybrid.HybridBrineResult) -> None:
 
 
 def test_native_replay_and_audit(run: hybrid.HybridBrineResult) -> None:
-    packets = Path(engine.provenance()[0]).parent / "data" / "packets"
-    model = engine.Mixture(engine.Parameters.from_packets(packets, [("held-2014-strategy2/2", hybrid.NACL)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", hybrid.NACL)]))
     amounts = (55.508 * (1 - run.recovery), 1.0, 1.0)
     x = [n / sum(amounts) for n in amounts]
     pure_water = [1.0, 0.0, 0.0]

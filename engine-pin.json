@@ -1,7 +1,7 @@
 {
-  "tag": "main-548fd08e72346700dc3745ed941b6944d7673f9f",
-  "commit": "548fd08e72346700dc3745ed941b6944d7673f9f",
-  "filename": "epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl",
-  "sha256": "211b37e30d67cb87f6b08ec0c64622a9f5bfb6690385d5a5bddaa298e396b5dc",
-  "wheel_path": "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl"
+  "tag": "v0.2.2",
+  "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+  "filename": "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl",
+  "sha256": "969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f",
+  "wheel_path": "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl"
 }

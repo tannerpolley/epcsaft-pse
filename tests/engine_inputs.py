@@ -4,13 +4,13 @@ from typing import Any
 
 import epcsaft as engine
 
-from epcsaft_pse.examples._salt_inputs import NACL, PACKETS, halite_declaration
+from epcsaft_pse.examples._salt_inputs import NACL, halite_declaration, packet_root
 
-__all__ = ["NACL", "PACKETS", "direct", "halite_declaration", "mixture"]
+__all__ = ["NACL", "direct", "halite_declaration", "mixture", "packet_root"]
 
 
 def mixture(packet: str, names: tuple[str, ...]) -> engine.Mixture:
-    params = engine.Parameters.from_packets(PACKETS, [(packet, names)])
+    params = engine.Parameters.from_packets(packet_root(), [(packet, names)])
     # Constant Cp for an enthalpy interface test, with no claim to ion calorimetry.
     form = engine.IdealPolynomial([30.0, 0.0], 300.0, 1000.0, 50.0)
     interval = engine.IdealInterval(150, 350, True, True, engine.IdealCorrelation(form, 1e5))

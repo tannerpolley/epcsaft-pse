@@ -63,10 +63,10 @@ wheels = [
 
 [[package]]
 name = "epcsaft"
-version = "0.2.0"
-source = { path = "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl" }
+version = "0.2.2"
+source = { path = "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl" }
 wheels = [
-    { filename = "epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:211b37e30d67cb87f6b08ec0c64622a9f5bfb6690385d5a5bddaa298e396b5dc" },
+    { filename = "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f" },
 ]
 
 [package.metadata]
@@ -107,7 +107,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "epcsaft", path = "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl" },
+    { name = "epcsaft", path = "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl" },
     { name = "idaes-pse", specifier = ">=2.13" },
     { name = "prommis", marker = "extra == 'prommis'", git = "https://github.com/prommis/prommis.git?rev=68c88dba2b03b39357995b5c53d04337be66a6bd" },
     { name = "pyomo", specifier = ">=6.10.1" },

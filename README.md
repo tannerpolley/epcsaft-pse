@@ -17,7 +17,7 @@ conda activate epcsaft
 pip install epcsaft-pse==0.2.0
 ```
 
-Development and CI pin the Engine 0.2.0 wheel for CPython 3.13 on Linux x86-64
+Development and CI pin the public Engine 0.2.2 release wheel for CPython 3.13 on Linux x86-64
 with glibc 2.39 or newer (`manylinux_2_39`).
 
 ## Homogeneous pressure properties
@@ -317,18 +317,19 @@ dose by 1,000 s/mol. The solver uses `tol=1e-10`, `constr_viol_tol=1e-10`, and
 starting recoveries and both Hessian modes against the pinned optimum, standalone
 Reaktoro, and native ePC-SAFT.
 
-## Access
+## Example inputs
 
-The development and CI wheel pin uses a private release in
-`tannerpolley/epcsaft-dev`. GitHub withholds its
-download secret from fork pull requests, so a maintainer runs the full CI
-job from a branch in this repository for those contributions.
+The examples read Engine packets and reference inputs at run time, not at
+import. They look in `EPCSAFT_PACKETS_DIR` for packets and in
+`EPCSAFT_SOURCE_DIR` for an epcsaft checkout or extracted source distribution
+(`epcsaft-<version>.tar.gz`) at the installed version.
+Without either, a local wheel pin supplies the files fetched beside it, and
+PyPI or Conda installs fall back to `epcsaft.installed_packet_root()`.
 
 ## Maintainer setup
 
 Install Bash, GitHub CLI, jq, curl, uv and Conda with conda-forge. From the
-repository root, authenticate with `gh auth login` using an account that can
-read the private release, then run:
+repository root, authenticate with `gh auth login`, then run:
 
 ```sh
 scripts/fetch-engine-inputs.sh
@@ -344,7 +345,8 @@ export IDAES_DATA="$PWD/build/idaes"
 ```
 
 The fetch script checks the downloaded SHA-256 sidecar, computes the wheel's
-checksum, compares GitHub's asset digest, verifies the tag target and checks
+checksum, compares GitHub's asset digest, verifies that the annotated `v*`
+release tag in `tannerpolley/epcsaft` points to the pinned commit and checks
 the release manifest against [engine-pin.json](engine-pin.json). It keeps the
 verified wheel under `build/engine-wheels/` because the installed Engine
 hashes its local wheel file to report provenance. The script fetches the
@@ -359,7 +361,6 @@ environment, use `uv sync --locked --no-dev --extra prommis` and install the
 IDAES extensions in that environment. IDAES supplies the Ipopt executable and
 the PyNumero ASL library.
 
-In this repository's GitHub settings, add the Actions secret
-`EPCSAFT_DEV_WHEEL_TOKEN` with a token scoped to read-only Contents access on
-`tannerpolley/epcsaft-dev`. CI uses it to download and verify the three release
-assets. Keep the wheel local to the checkout or CI runner.
+CI fetches the public release with the workflow's own read-only token, so the
+full job also runs on fork pull requests. Keep the wheel local to the checkout
+or CI runner.

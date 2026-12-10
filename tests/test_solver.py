@@ -10,7 +10,7 @@ import epcsaft as engine
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
-from engine_inputs import NACL, PACKETS, halite_declaration
+from engine_inputs import NACL, halite_declaration, packet_root
 from epcsaft import equilibrium as eq
 from epcsaft.idaes import asl_library
 from pyomo.contrib.pynumero.asl import AmplInterface  # type: ignore[import-untyped]
@@ -31,7 +31,7 @@ u = p.units
 
 
 def held_brine() -> engine.Mixture:
-    return engine.Mixture(engine.Parameters.from_packets(PACKETS, [("held-2014-strategy2/1", NACL)]))
+    return engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/1", NACL)]))
 
 
 @pytest.fixture(scope="module")
