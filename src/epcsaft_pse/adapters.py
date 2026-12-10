@@ -19,6 +19,8 @@ def adapt_mcas(
     species: Mapping[str, str],
     counter_ion: str | None = None,
     composition: str | None = None,
+    temperature: Any = None,
+    pressure: Any = None,
     **options: Any,
 ) -> EpcsaftBlock:
     """Bind an MCAS liquid state to an Engine block.
@@ -26,6 +28,8 @@ def adapt_mcas(
     Composition defaults to MCAS's material-flow basis. Select
     `conc_mass_phase_comp` to use MCAS mass concentrations. Name the
     counter-ion for charged records. Make up charge on the MCAS state.
+    `temperature` and `pressure` replace the state's own, e.g. with a fixed unit
+    inlet temperature for an activity reference on a state whose own is free.
     """
     if composition is None:
         composition = {
@@ -49,7 +53,10 @@ def adapt_mcas(
 
     return EpcsaftBlock(
         model=model,
-        state={"temperature": state.temperature, "pressure": state.pressure},
+        state={
+            "temperature": state.temperature if temperature is None else temperature,
+            "pressure": state.pressure if pressure is None else pressure,
+        },
         composition=getattr(state, composition),
         index=("Liq",),
         species=species,

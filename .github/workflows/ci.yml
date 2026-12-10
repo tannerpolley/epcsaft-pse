@@ -49,3 +49,33 @@ jobs:
           .venv/bin/ruff check
           .venv/bin/mypy src tests
           .venv/bin/pytest --fail-on-skip
+
+  optional-extras:
+    runs-on: ubuntu-24.04
+    env:
+      UV_NO_CACHE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch verified Engine inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-engine-inputs.sh
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          enable-cache: false
+      - name: Base install imports without WaterTAP or PrOMMiS
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/base
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends liblapack3
+          uv sync --locked --no-dev --python 3.13
+          "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py base
+      - name: The prommis extra alone builds the ion-exchange adapter
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/prommis
+        run: |
+          uv sync --locked --no-dev --extra prommis --python 3.13
+          "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py prommis

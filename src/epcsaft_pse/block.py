@@ -94,9 +94,16 @@ def check_activity_reference(model: Any) -> None:
 
 
 def refresh_activity_references(block_or_model: Any) -> None:
-    """Call refresh_activity_reference() on every EpcsaftBlock with activity outputs below the argument."""
+    """Call refresh_activity_reference() on every EpcsaftBlock with activity outputs below the argument.
+
+    Then run the value-only refresh an adapter registered on a block below it (S4a permittivity).
+    """
     for b in _activity_blocks(block_or_model, active=None):
         b.refresh_activity_reference()
+    for b in block_or_model.block_data_objects(descend_into=True):
+        # __dict__ avoids IDAES build-on-demand lookups on state blocks.
+        if (hook := b.__dict__.get("_epcsaft_refresh")) is not None:
+            hook()
 
 
 @declare_process_block_class("EpcsaftBlock")
