@@ -11,7 +11,7 @@ requires-python = ">=3.13,<3.14"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 dependencies = [
-    "epcsaft>=0.2.0,<0.3",
+    "epcsaft>=0.2.2,<0.3",
     "idaes-pse>=2.13",
     "pyomo>=6.10.1",
 ]
@@ -28,7 +28,7 @@ dev = ["epcsaft-pse[prommis,reaktoro,watertap]", "mypy", "pytest", "ruff"]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]
-epcsaft = { path = "build/engine-wheels/main-548fd08e72346700dc3745ed941b6944d7673f9f/epcsaft-0.2.0-cp313-cp313-manylinux_2_39_x86_64.whl" }
+epcsaft = { path = "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl" }
 prommis = { git = "https://github.com/prommis/prommis.git", rev = "68c88dba2b03b39357995b5c53d04337be66a6bd" }
 
 [tool.pytest.ini_options]

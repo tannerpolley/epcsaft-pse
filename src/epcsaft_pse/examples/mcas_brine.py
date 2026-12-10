@@ -12,13 +12,11 @@ from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from watertap.property_models.multicomp_aq_sol_prop_pack import MCASParameterBlock  # type: ignore[import-untyped]
 
 from epcsaft_pse import adapt_mcas, get_coupled_cyipopt_solver
-from epcsaft_pse.examples._salt_inputs import NACL, PACKETS
+from epcsaft_pse.examples._salt_inputs import NACL, packet_root
 
 SPECIES = dict(zip(("H2O", "Na_+", "Cl_-"), NACL, strict=True))
 T, P = 298.15, 1e5
-HAMER_WU = (
-    PACKETS / "hamer-wu-1972-aqueous-alkali-halides/1/observations/hamer-wu-1972-aqueous-alkali-halides.csv"
-)
+HAMER_WU = "hamer-wu-1972-aqueous-alkali-halides/1/observations/hamer-wu-1972-aqueous-alkali-halides.csv"
 
 
 @dataclass(frozen=True)
@@ -47,7 +45,7 @@ class BrineResult:
 def main() -> BrineResult:
     """Remove 25% of the water from 3 molal NaCl and evaluate the concentrate."""
     mixture = engine.Mixture(
-        engine.Parameters.from_packets(PACKETS, [("held-cameretti-sadowski-2008/3", NACL)])
+        engine.Parameters.from_packets(packet_root(), [("held-cameretti-sadowski-2008/3", NACL)])
     )
     mw_water = mixture.parameters.molar_masses[0]
     m = p.ConcreteModel()
@@ -90,7 +88,7 @@ def main() -> BrineResult:
     solution = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-12).solve(m)
     reference = mixture.reference(T, P, solvent_fractions=(1, 0, 0), ions=NACL[1:], stoichiometry=(1, 1))
     rows = []
-    with HAMER_WU.open(newline="") as observations:
+    with (packet_root() / HAMER_WU).open(newline="") as observations:
         for row in csv.DictReader(observations):
             molality = float(row["molality_mol_kg"])
             if row["salt"] == "NaCl" and 0.001 <= molality <= 6:

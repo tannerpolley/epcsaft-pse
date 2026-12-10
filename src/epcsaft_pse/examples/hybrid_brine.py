@@ -9,7 +9,6 @@ The dimensionless objective weights are illustrative and carry no real-plant cla
 from collections.abc import Iterable
 from dataclasses import dataclass
 from math import fsum
-from pathlib import Path
 from typing import Any
 
 import epcsaft as engine
@@ -18,6 +17,7 @@ import pyomo.environ as p  # type: ignore[import-untyped]
 from reaktoro_pse.reaktoro_block import ReaktoroBlock  # type: ignore[import-untyped]
 
 from epcsaft_pse import EpcsaftBlock, get_coupled_cyipopt_solver
+from epcsaft_pse.examples._salt_inputs import packet_root
 
 FEED = {"H2O": 55.508, "Na": 1.0, "Cl": 1.0, "Ca": 0.004, "HCO3": 0.008}  # mol/s
 NACL = ("water", "sodium-cation", "chloride-anion")
@@ -66,8 +66,7 @@ def _coupled_model(recovery: float, derivatives: str) -> Any:
     def split(m: Any, species: str) -> Any:
         return m.concentrate[species] + m.product[species] == FEED[species] * FLOW
 
-    packets = Path(engine.provenance()[0]).parent / "data" / "packets"
-    mixture = engine.Mixture(engine.Parameters.from_packets(packets, [("held-2014-strategy2/2", NACL)]))
+    mixture = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", NACL)]))
     m.osmotic_pressure = p.Var(initialize=80, units=u.bar)
     m.brine = EpcsaftBlock(
         model=mixture,

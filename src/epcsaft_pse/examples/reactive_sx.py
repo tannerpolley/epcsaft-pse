@@ -25,7 +25,7 @@ from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
 
 from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
-from epcsaft_pse.examples._salt_inputs import NA, PACKETS, WATER
+from epcsaft_pse.examples._salt_inputs import NA, WATER, engine_source_root, packet_root
 from epcsaft_pse.mscontactor import ContactorEquilibrium
 
 BUTANOL, ACETATE, ACID, H, OH = (
@@ -35,7 +35,7 @@ SPECIES = (WATER, BUTANOL, NA, ACETATE, ACID, H, OH)
 AQ, ORG = "aqueous", "organic"
 PHASES = (AQ, ORG)
 TABLE_COMPONENTS = (WATER, BUTANOL, "salt")
-TABLE_S1 = PACKETS.parents[1] / "engine/tests/cases/sodium-acetate-butanol-reacting-lle/inputs/source"
+TABLE_S1 = "engine/tests/cases/sodium-acetate-butanol-reacting-lle/inputs/source"
 PACKET = "sodium-acetate-butanol-reacting-lle/1"
 T, P = 298.15, 1e5
 ROW_TOL = 1e-10
@@ -92,7 +92,7 @@ class StreamStateData(StateBlockData):
 
 
 def table_s1_rows() -> list[dict[str, str]]:
-    with (TABLE_S1 / "table-s1-ch3coona.csv").open(newline="") as observations:
+    with (engine_source_root() / TABLE_S1 / "table-s1-ch3coona.csv").open(newline="") as observations:
         return list(csv.DictReader(line for line in observations if not line.startswith("#")))
 
 
@@ -111,7 +111,7 @@ def reacting_problem(
     aq = [0.0, 0.01, 1.5 * salt, 1.5 * salt, 1e-7, 1e-12, 1e-6]
     org = [0.3, 0.0, salt / 10, salt / 10, 1e-7, 1e-12, 1e-8]
     aq[0], org[1] = 1 - sum(aq[1:]), 1 - org[0] - sum(org[2:])
-    records = json.loads((PACKETS / PACKET / "parameters/reactions.json").read_text())["reactions"]
+    records = json.loads((packet_root() / PACKET / "parameters/reactions.json").read_text())["reactions"]
     problem = eq.Problem(
         T=T,
         P=P,
@@ -184,7 +184,7 @@ class ExtractionResult:
 
 def main() -> ExtractionResult:
     """Solve the five-stage E5 cascade and compare four single-stage splits with Table S1."""
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(PACKET, SPECIES)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [(PACKET, SPECIES)]))
     rows = table_s1_rows()
     problem, feed = reacting_problem(model, rows[0])
 
@@ -227,7 +227,7 @@ def main() -> ExtractionResult:
     solution = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-12).solve(m)
     ties = [_compare_tie_line(model, problem, rows[0])]
     ties.extend(_compare_tie_line(model, reacting_problem(model, row)[0], row) for row in rows[1:])
-    source = json.loads((TABLE_S1 / "source-values.json").read_text())
+    source = json.loads((engine_source_root() / TABLE_S1 / "source-values.json").read_text())
     return ExtractionResult(
         m, adapter, str(solution.solver.termination_condition), adapter.audit(), ties,
         source["standard_uncertainty_w"]["table_s1"], source["reported_absolute_average_deviation_w"]["ternary"],

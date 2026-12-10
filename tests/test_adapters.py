@@ -7,7 +7,7 @@ from typing import Any
 import epcsaft as engine
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
-from engine_inputs import NACL, PACKETS, direct, halite_declaration, mixture
+from engine_inputs import NACL, direct, halite_declaration, mixture, packet_root
 from epcsaft.idaes import asl_library, solve_with_diagnostics
 from idaes.core import FlowsheetBlock, MaterialFlowBasis  # type: ignore[import-untyped]
 from idaes.core.solvers import get_solver  # type: ignore[import-untyped]
@@ -63,7 +63,7 @@ def mcas_state(
 
 
 def test_mcas_f3_with_flowsheet_makeup() -> None:
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [("held-2014-strategy2/1", NACL)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/1", NACL)]))
     mw = model.parameters.molar_masses[0]
     m, sb = mcas_state(water_mass=mw)
     sb.pressure.fix(101325)

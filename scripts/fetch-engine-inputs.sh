@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 read_pin() { jq -er --arg key "$1" '.[$key]' engine-pin.json; }
 
-release_repo=tannerpolley/epcsaft-dev
+release_repo=tannerpolley/epcsaft
 tag=$(read_pin tag)
 commit=$(read_pin commit)
 wheel=$(read_pin filename)
@@ -22,9 +22,9 @@ printf '%s  %s\n' "$sha256" "$wheel" | cmp - "$download/$wheel.sha256"
 gh api "repos/$release_repo/releases/tags/$tag" \
     | jq -e --arg wheel "$wheel" --arg digest "sha256:$sha256" \
         'any(.assets[]; .name == $wheel and .digest == $digest)' >/dev/null
-gh api "repos/$release_repo/git/ref/tags/$tag" \
-    | jq -e --arg commit "$commit" \
-        '.object.type == "commit" and .object.sha == $commit' >/dev/null
+# Release tags are annotated; the commits endpoint peels them to their commit.
+[[ $tag == v* ]]
+[[ $(gh api "repos/$release_repo/commits/refs/tags/$tag" --jq .sha) == "$commit" ]]
 jq -e --arg commit "$commit" --arg wheel "$wheel" --arg sha256 "$sha256" \
     '.commit == $commit and .wheel == $wheel and .sha256 == $sha256' \
     "$download/release.json" >/dev/null
@@ -45,7 +45,7 @@ fetch_source_file() {
     local path="$1"
     mkdir -p -- "$(dirname -- "$wheel_dir/$path")"
     curl --fail --silent --show-error --location \
-        "https://raw.githubusercontent.com/tannerpolley/epcsaft/$commit/$path" --output "$download/packet-file"
+        "https://raw.githubusercontent.com/$release_repo/$commit/$path" --output "$download/packet-file"
     if ! cmp --silent -- "$download/packet-file" "$wheel_dir/$path"; then
         mv -- "$download/packet-file" "$wheel_dir/$path"
     fi

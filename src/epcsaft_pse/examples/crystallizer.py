@@ -14,11 +14,12 @@ from epcsaft_pse.examples._salt_inputs import (
     CL,
     NA,
     NACL,
-    PACKETS,
     WATER,
     K,
+    engine_source_root,
     halite_declaration,
     mixed_salt_declaration,
+    packet_root,
 )
 
 T, P = 298.15, 101325.0
@@ -67,7 +68,7 @@ def _mixed_feed(water: float, kcl: Any) -> dict[str, Any]:
 def _halite_energy_balance(m: Any) -> None:
     # Use the Engine's halite caloric case: ideal water plus the neutral NaCl
     # combination established by JANAF halite and its Clarke–Glew dissolution law.
-    source = PACKETS.parents[1] / "engine/data/reference/mea-zero-inventory/ideal-calorics.json"
+    source = engine_source_root() / "engine/data/reference/mea-zero-inventory/ideal-calorics.json"
     record = json.loads(source.read_text())
     water = record["components"]["water"]
     pressure = record["reference_pressure_pa"]
@@ -75,7 +76,7 @@ def _halite_energy_balance(m: Any) -> None:
     low, high = water["range_k"]
     interval = engine.IdealInterval(low, high, True, True, engine.IdealCorrelation(form, pressure))
     model = engine.Mixture(
-        engine.Parameters.from_packets(PACKETS, [(HELD, NACL)]),
+        engine.Parameters.from_packets(packet_root(), [(HELD, NACL)]),
         thermochemistry=engine.ThermochemistryRecord(pressure, [[interval], [], []]),
     )
     feed = {WATER: 1 / model.parameters.molar_masses[0], NA: 7.0, CL: 7.0}
@@ -113,7 +114,7 @@ class CrystallizerResult:
 def main() -> CrystallizerResult:
     """Solve the salt dose for 2 mol sylvite, the first-solid onset and the halite-only duty."""
     names = (WATER, NA, K, CL)
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(HELD, names)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [(HELD, names)]))
     water = 1 / model.parameters.molar_masses[0]
     declaration = mixed_salt_declaration()
     m = p.ConcreteModel()

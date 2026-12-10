@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import epcsaft as engine
-from engine_inputs import NACL, PACKETS, halite_declaration
+from engine_inputs import NACL, halite_declaration, packet_root
 from epcsaft import equilibrium as eq
 from epcsaft import regression
 
@@ -34,7 +34,7 @@ class Case:
 
 def liquids() -> Case:
     names = (WATER, "isobutanol")
-    params = engine.Parameters.from_packets(PACKETS, [("khudaida-2026-figure-2-electrolyte-lle/7", names)])
+    params = engine.Parameters.from_packets(packet_root(), [("khudaida-2026-figure-2-electrolyte-lle/7", names)])
     # Constant Cp is a caloric interface fixture.
     form = engine.IdealPolynomial([30, 0], 300, 1000, 50)
     interval = engine.IdealInterval(150, 350, True, True, engine.IdealCorrelation(form, 1e5))
@@ -68,7 +68,7 @@ def liquids() -> Case:
 def salts(multiple: bool) -> Case:
     names = (WATER, NA, K, CL) if multiple else NACL
     packet = "held-2014-strategy2/" + ("2" if multiple else "1")
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(packet, names)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [(packet, names)]))
     feed = {
         WATER: 1 / model.parameters.molar_masses[0],
         NA: 8.0 if multiple else 10.0,
@@ -88,6 +88,6 @@ def salts(multiple: bool) -> Case:
 
 
 def reacting() -> Case:
-    model = engine.Mixture(engine.Parameters.from_packets(PACKETS, [(PACKET, D1)]))
+    model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [(PACKET, D1)]))
     problem, feed = reacting_problem(model, table_s1_rows()[0])
     return Case(model, problem, feed, EQUILIBRIUM_OPTIONS)

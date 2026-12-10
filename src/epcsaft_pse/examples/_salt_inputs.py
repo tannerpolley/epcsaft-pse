@@ -2,6 +2,8 @@
 
 import json
 import math
+import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -9,14 +11,52 @@ import epcsaft as engine
 from epcsaft import equilibrium as eq
 from epcsaft.eos import solid_calorics
 
-PACKETS = Path(engine.provenance()[0]).parent / "data" / "packets"
 WATER, NA, K, CL = "water", "sodium-cation", "potassium-cation", "chloride-anion"
 NACL = (WATER, NA, CL)
 
 
+@cache
+def _local_wheel_dir() -> Path | None:
+    # A local wheel pin reports its path; scripts/fetch-engine-inputs.sh puts
+    # the pinned commit's source files beside it. Other installs report a string.
+    wheel = engine.provenance()[0]
+    return wheel.parent if isinstance(wheel, Path) else None
+
+
+def engine_source_root() -> Path:
+    """Return the Engine source tree that holds packets and reference inputs.
+
+    ``EPCSAFT_SOURCE_DIR`` names an epcsaft checkout or extracted GitHub
+    release archive; otherwise a local wheel pin's directory is used.
+    """
+    if root := os.environ.get("EPCSAFT_SOURCE_DIR"):
+        return Path(root)
+    if (root_dir := _local_wheel_dir()) is not None:
+        return root_dir
+    raise FileNotFoundError(
+        "The installed Engine has no local source files; set EPCSAFT_SOURCE_DIR "
+        "to an epcsaft checkout or extracted GitHub release archive "
+        "(tannerpolley/epcsaft v<version> release) at the installed version."
+    )
+
+
+def packet_root() -> Path:
+    """Return the Engine packet root.
+
+    Order: ``EPCSAFT_PACKETS_DIR``, then ``data/packets`` under
+    engine_source_root, then the installed packets.
+    """
+    if root := os.environ.get("EPCSAFT_PACKETS_DIR"):
+        return Path(root)
+    try:
+        return engine_source_root() / "data" / "packets"
+    except FileNotFoundError:
+        return engine.installed_packet_root()
+
+
 def halite_declaration(version: int = 2, *, calorics: bool = False) -> dict[str, Any]:
     solid = json.loads(
-        (PACKETS / f"nist-janaf-1998-halite/{version}/parameters/parameters.json").read_text()
+        (packet_root() / f"nist-janaf-1998-halite/{version}/parameters/parameters.json").read_text()
     )["solids"][0]
     d = solid["dissolution"]
     if version == 1:
