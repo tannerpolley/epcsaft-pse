@@ -29,6 +29,7 @@ from epcsaft.examples.li_bicarbonate.model import (
     case,
 )
 from epcsaft.idaes import PropertyExternalFunction, asl_library
+from equilibrium_cases import liquids as neutral_liquids
 from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.models.unit_models import HeatExchanger  # type: ignore[import-untyped]
@@ -259,4 +260,30 @@ def test_heat_exchanger_on_liquid_states() -> None:
         inlet, outlet = side.properties_in[0], side.properties_out[0]
         flow = sum(pe.value(x) for x in inlet.flow_mol_comp.values())
         assert sign * flow * cp * pe.value(outlet.temperature - inlet.temperature) == pytest.approx(duty, rel=1e-8)
+    assert_units_consistent(m)
+
+
+def test_neutral_mixture_state_block_builds_and_evaluates() -> None:
+    neutral = neutral_liquids()
+    water, isobutanol = neutral.model.component_ids
+    m = flowsheet(
+        model=neutral.model,
+        problem=neutral.problem,
+        inventories={"W": {water: 1.0}, "B": {isobutanol: 1.0}},
+        engine_controls=("W", "B"),
+        feed_matrix={water: [1.0, 0.0], isobutanol: [0.0, 1.0]},
+        phases={"aqueous": "Liq", "organic": "Liq2"},
+        identity_component="isobutanol",
+        continuation=neutral.options["continuation"],
+    )
+    m.fs.state = m.fs.params.build_state_block([0], has_phase_equilibrium=True, defined_state=True)
+    state = m.fs.state[0]
+    state.flow_mol_comp["W"].fix(0.7)
+    state.flow_mol_comp["B"].fix(0.3)
+    state.temperature.fix(neutral.problem.T)
+    state.pressure.fix(neutral.problem.P)
+    assert degrees_of_freedom(m) == 0
+    m.fs.state.initialize()
+    _solve(m)
+    assert pe.value(state.dens_mol_liq) > 0
     assert_units_consistent(m)

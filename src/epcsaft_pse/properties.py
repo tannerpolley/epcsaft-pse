@@ -470,14 +470,14 @@ class ConservedEquilibriumStateData(StateBlockData):
         liquid = params._liquid
         support = set(params._fluids[params._liquid_engine].support or params._ids)
         weights = {j: true[liquid, j] / RATE if j in support else 0.0 for j in params._ids}
-        cation = next(j for j in params._ids if params._charges[j] > 0 and j in support)
+        cation = next((j for j in params._ids if params._charges[j] > 0 and j in support), None)
         self.dens_mol_liq = Var(units=u.mol / u.m**3, initialize=5e4)
         self.density = EpcsaftBlock(
             model=cfg.model,
             state=state,
             composition=weights,
             basis="mol",
-            counter_ion=cation if any(params._charges.values()) else None,
+            counter_ion=cation if any(params._charges[j] for j in support) else None,
             derivatives=cfg.derivatives,
             outputs={("density", None): self.dens_mol_liq},
         )
