@@ -17,8 +17,8 @@ PIN = json.loads((ROOT / "engine-pin.json").read_text(encoding="utf-8"))
 REF = json.loads(
     (ROOT / "tests/data/prommis_a2d8904_reference.json").read_text(encoding="utf-8")
 )
-RTOL = REF["parity_rule"]["rtol"]
-ATOL_PER_FEED = REF["parity_rule"]["atol_per_unit_feed"]
+RTOL = 1e-8
+ATOL_PER_FEED = 1e-10
 WATER_KG_MOL = REF["definitions"]["nonsx_546"]["water_molar_mass_kg_mol"]
 PROMMIS_COMMIT = "a2d89044ef9902a49910608810cefff0399b18b7"
 CARBONATION_FIT_SHA256 = (
@@ -95,6 +95,11 @@ def _walk_paired_numbers(
         assert a == b, f"bool mismatch at {'.'.join(path)}"
         return 0
     if isinstance(a, (int, float)):
+        if float(b) == 0.0:
+            assert float(a) == 0.0, (
+                f"exact-zero branch violated at {'.'.join(path)}: actual={a!r}, expected=0.0"
+            )
+            return 1
         is_intensive = any(part in INTENSIVE_KEYS for part in path)
         atol = 0.0 if is_intensive else ATOL_PER_FEED * feed_total
         _assert_within_parity(float(a), float(b), atol=atol, label=".".join(path))
@@ -127,6 +132,8 @@ def _check_provenance(ref: dict[str, Any]) -> None:
     assert ref["engines"]["0.2.1"]["asl_library_sha256"] == ENGINE_0_2_1_ASL_SHA256
     assert ref["prommis"]["commit"] == PROMMIS_COMMIT
     assert ref["prommis"]["carbonation_fit"]["sha256"] == CARBONATION_FIT_SHA256
+    assert ref["parity_rule"]["rtol"] == RTOL
+    assert ref["parity_rule"]["atol_per_unit_feed"] == ATOL_PER_FEED
     nonsx = ref["definitions"]["nonsx_546"]
     assert nonsx["test"].endswith(
         "tests/test_material_finishing.py::test_nonsx_liquor_to_cake"
@@ -275,12 +282,29 @@ def test_provenance_and_parity_negative_controls() -> None:
     with pytest.raises(AssertionError):
         _check_provenance(bad_asl)
 
+    bad_asl_021 = deepcopy(REF)
+    bad_asl_021["engines"]["0.2.1"]["asl_library_sha256"] = "0" * 64
+    with pytest.raises(AssertionError):
+        _check_provenance(bad_asl_021)
+
+    bad_rtol = deepcopy(REF)
+    bad_rtol["parity_rule"]["rtol"] = 2e-8
+    with pytest.raises(AssertionError):
+        _check_provenance(bad_rtol)
+
     bad_carb = deepcopy(REF)
     bad_carb["results"]["0.2.1"]["reference"]["carbonation"]["reference_feed"][
         "anchor_1_mol_kg"
     ]["0.0"] = 1000.0
     with pytest.raises(AssertionError):
         _check_recorded_parity(bad_carb)
+
+    bad_zero = deepcopy(REF)
+    bad_zero["results"]["0.2.2"]["reference"]["electrolyte_flash"][
+        "native_flash_test_point"
+    ]["flow_mol_phase_comp"]["Vap|Li"] = 5e-9
+    with pytest.raises(AssertionError):
+        _check_recorded_parity(bad_zero)
 
     bad_dens = deepcopy(REF)
     bad_dens["results"]["0.2.2"]["reference"]["electrolyte_flash"]["bicarbonation"][
