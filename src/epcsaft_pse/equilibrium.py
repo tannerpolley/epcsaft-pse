@@ -25,6 +25,47 @@ _SYMBOLS = {
 }
 
 
+def feed_amounts(ids: Any, offset: Any, matrix: Any, controls: Any) -> dict[str, float]:
+    """Species amounts of the affine feed map, offset + matrix·controls."""
+    amounts: dict[str, float] = {}
+    # Match C++ AslFeedMap::amounts sequential accumulation. Python sum() compensates
+    # rounding, and a record whose anchor feed differs in the last bit refuses its own
+    # anchor ("central result does not match the compiled system").
+    for species, base, row in zip(ids, offset, matrix, strict=True):
+        total = float(base)
+        for a, v in zip(row, controls, strict=True):
+            total += a * v
+        amounts[species] = total
+    return amounts
+
+
+def compile_record(
+    model: Any,
+    problem: eq.Problem,
+    continuation: Any,
+    offset: Any,
+    matrix: Any,
+    controls: Any,
+    identity: int,
+    minimum_gap: float,
+    *,
+    warm_start: bool | None = None,
+) -> str:
+    """Compile the declared-support ASL record anchored at the feed map's value at controls."""
+    anchor = replace(problem, feed=eq.Amounts(feed_amounts(model.component_ids, offset, matrix, controls)))
+    return eq.asl_record(
+        model,
+        anchor,
+        continuation if continuation is not None else eq.Continuation(),
+        offset,
+        matrix,
+        controls,
+        identity,
+        minimum_gap,
+        warm_start=warm_start,
+    )
+
+
 class EquilibriumRows:
     def __init__(self, block: Any, composition: Composition, state: tuple[Any, Any]):
         cfg = block.config
@@ -66,17 +107,21 @@ class EquilibriumRows:
         if isinstance(identity, str):
             identity = self.keys.index(identity) if identity in self.keys else self.ids.index(identity)
         self.minimum_gap = cfg.minimum_gap if cfg.minimum_gap is not None else (ulp(1.0) if len(self.phases) == 2 else 0.0)
-        record = eq.asl_record(
-            self.model,
-            anchor,
-            cfg.continuation if cfg.continuation is not None else eq.Continuation(),
-            self.offset,
-            self.matrix,
-            [value(c) for c in self.controls],
-            identity or 0,
-            self.minimum_gap,
-            warm_start=cfg.warm_start,
-        )
+        # A prebuilt record (ConservedEquilibriumParameterBlock) is shared by every state block.
+        record = cfg.record if "record" in cfg else None
+        if record is None:
+            record = compile_record(
+                self.model,
+                anchor,
+                cfg.continuation,
+                self.offset,
+                self.matrix,
+                [value(c) for c in self.controls],
+                identity or 0,
+                self.minimum_gap,
+                warm_start=cfg.warm_start,
+            )
+        self.record = record
         self.args = (
             *state,
             *self.controls,
@@ -94,14 +139,7 @@ class EquilibriumRows:
             self.functions[name] = callback
 
     def problem_at_inputs(self, problem: eq.Problem) -> eq.Problem:
-        vals = [value(c) for c in self.controls]
-        amounts: dict[str, float] = {}
-        # Match C++ AslFeedMap::amounts sequential accumulation (avoid Python sum() compensated rounding).
-        for species, offset, row in zip(self.ids, self.offset, self.matrix, strict=True):
-            total = float(offset)
-            for a, v in zip(row, vals, strict=True):
-                total += a * v
-            amounts[species] = total
+        amounts = feed_amounts(self.ids, self.offset, self.matrix, [value(c) for c in self.controls])
         return replace(
             problem,
             T=value(self.state[0]),

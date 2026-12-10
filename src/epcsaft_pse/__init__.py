@@ -10,5 +10,14 @@ from .block import refresh_activity_references as refresh_activity_references
 from .mscontactor import adapt_mscontactor as adapt_mscontactor
 from .mscontactor import mscontactor_reactions as mscontactor_reactions
 from .prommis import adapt_ion_exchange as adapt_ion_exchange
+from .properties import MAX_NACL_MOL_KG as MAX_NACL_MOL_KG
+from .properties import (
+    ConservedEquilibriumParameterBlock as ConservedEquilibriumParameterBlock,
+)
+from .properties import SaturationBranchError as SaturationBranchError
+from .properties import carbonation_sle as carbonation_sle
+from .properties import check_salt_domain as check_salt_domain
+from .properties import check_saturation_branch as check_saturation_branch
+from .properties import salt_coordinate as salt_coordinate
 from .solver import get_coupled_cyipopt_solver as get_coupled_cyipopt_solver
 from .watertap import adapt_nanofiltration_dspmde as adapt_nanofiltration_dspmde
