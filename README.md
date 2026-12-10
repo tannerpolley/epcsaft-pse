@@ -250,12 +250,38 @@ equilibrium call remains in the model. `check_saturation_branch(m)` re-evaluates
 the index after a solve with the same threshold and raises `SaturationBranchError`
 if the solved inlet crossed it. The coupled solver runs it after each solve.
 
+### System enthalpy (`enthalpy="system"`)
+
+With `enthalpy="system"` each state carries `enth_flow` (W), the Engine record's
+total equilibrium system enthalpy of one second of its inventories, defined by one
+row on the record's `system_enthalpy` callback. Build refuses the option with
+`EnthalpyBasisError` and the Engine reason when the record cannot evaluate it, for
+example `missing_thermochemistry` on a model without ideal-gas calorics or with a
+solid that has no enthalpy record. The `li_bicarbonate` and carbonation packages
+keep the Phase 1 sensible liquid basis.
+
+This is a total balance only. `get_enthalpy_flow_terms(p)` returns `enth_flow` on
+the package's liquid phase and 0 on every other phase, and
+`default_energy_balance_type()` is `enthalpyTotal`. `enth_flow` is never a state
+or port variable, so an ideal-separation split partitions only flows,
+temperature and pressure. The state defines no `enth_mol`, `enth_mol_phase` or
+`enth_flow_phase`; reading one raises `EnthalpyBasisError`, which refuses
+`Separator(energy_split_basis=equal_molar_enthalpy)`.
+
+`check_enthalpy_consumers(m)` is read-only. It finds every active constraint that
+uses a package `enth_flow` and accepts only the state's own defining row,
+`ControlVolume0DBlockData.enthalpy_balances` (`Heater`, `Flash`) and
+`MixerData.enthalpy_mixing_equations`. Anything else, such as the
+`molar_enthalpy_splitting_eqn` of `Separator(energy_split_basis=enthalpy_split)`,
+raises `EnthalpyBasisError` naming the constraint. State `initialize()` and the
+coupled solver run it; call it yourself before a raw `SolverFactory` solve.
+
 The pinned IDAES phase-routing build (tannerpolley/idaes-pse `ebea0f54`) adds
 `Flash(phase_outlet_map=...)`. With released IDAES 2.13.0, use a
 phase-equilibrium control volume and an ideal `phaseFlow` Separator, or the
 PrOMMiS `Precipitator` linked to an equilibrium state.
 
-## Isothermal MSContactor stages
+## MSContactor equilibrium stages
 
 Use two steady-state molar streams with distinct property-package phases and an
 aqueous feed. Disable both energy balances and the organic pressure balance.
@@ -308,6 +334,31 @@ The audit returns the native charge, cold-solve and stability checks per
 element, plus actual and callback mol/s for each balance-determined outlet.
 A disagreement identifies the affected phase and component.
 
+### Non-isothermal stages (`energy=True`, nonreactive)
+
+`adapt_mscontactor(..., energy=True)` frees each stage temperature (the aqueous
+outlet temperature, started at `temperature`) and adds `stage.heat_duty` (W),
+fixed at 0 for an adiabatic stage. The streams keep `has_energy_balance=False`,
+because the Engine owns one enthalpy basis. Each stage closes
+
+Σ_inlets Σ_j n_j h_row1(T_in, P_in, x_in) + heat_duty = system_enthalpy(T, P, stage feed),
+
+where h_row1 is the Engine liquid molar enthalpy of each inlet or side stream at
+its own temperature, pressure and composition, and `stage.system_enthalpy` is the
+stage record's equilibrium enthalpy. For two nonreactive liquids the two bases
+agree exactly (Engine G3). The model needs thermochemistry; without it the
+Engine refuses the enthalpy rows. Fix a stage temperature and free its
+`heat_duty` to compute the duty of an isothermal stage.
+
+Each inlet uses the full model record with absent or zero-fixed species passed
+as the constant 0 (a structural zero), so inlet temperature, pressure and neutral
+flows can stay live. A free species initialized at exact 0 is refused, as is a
+partially populated electrolyte inlet that combines a structurally zero ion with a
+live ion, because a live composition derivative at zero ion support fails in the
+Engine (G1, tannerpolley/epcsaft#516). Seed present species strictly positive, or
+fix ions on partially populated electrolyte feeds. Reactive stages (S4c-2) are not
+supported yet.
+
 ## Coupled cyipopt solves
 
 Install the `reaktoro` extra and the native cyipopt dependencies for coupled
@@ -316,8 +367,8 @@ Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
 Import the helper from `epcsaft_pse`. It accepts the solver options of
 reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
 1e-8. It preserves positive ion bounds and disables Ipopt’s acceptable-level
-termination. Its solve first runs the read-only check_activity_reference(m)
-and afterwards the read-only check_saturation_branch(m).
+termination. Its solve first runs the read-only check_activity_reference(m) and
+check_enthalpy_consumers(m), and afterwards the read-only check_saturation_branch(m).
 
 Use the same derivative order for every active EpcsaftBlock. The helper selects
 exact Hessians for `derivatives="exact"` and limited-memory for

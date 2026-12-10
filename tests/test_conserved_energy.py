@@ -1,0 +1,294 @@
+"""Design v3 S2c: the ``enthalpy="system"`` total-balance option and its read-only consumer audit.
+
+``tests/data/mea`` holds, byte for byte, three Engine ``v0.2.2`` (commit 76feff4e) files:
+``engine/data/reference/mea-nominally-unloaded/{parameters,request}.json`` and
+``engine/data/reference/mea-zero-inventory/ideal-calorics.json``. ``mea_reference``
+transcribes ``engine/tests/native_inputs.py::nominally_unloaded_mea`` and
+``engine/tests/equilibrium/test_asl_equilibrium_record.py::reference_mea`` at that commit:
+the L+V reactive MEA record whose system enthalpy at R_Q0 is the Engine anchor H_ANCHOR.
+"""
+
+import hashlib
+import json
+import math
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+import pyomo.environ as pe  # type: ignore[import-untyped]
+import pytest
+from carbonation_inputs import carbonation_model
+from epcsaft import (
+    IdealCorrelation,
+    IdealInterval,
+    IdealPolynomial,
+    IdealShomate,
+    Mixture,
+    Parameters,
+    ThermochemistryRecord,
+)
+from epcsaft import equilibrium as eq
+from epcsaft.idaes import PropertyExternalFunction, asl_library
+from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
+from idaes.models.unit_models import Heater, HeatExchanger, Separator  # type: ignore[import-untyped]
+from idaes.models.unit_models.separator import EnergySplittingType, SplittingType  # type: ignore[import-untyped]
+from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
+from released_units import FLASH
+from test_conserved_properties import vlse
+
+from epcsaft_pse import (
+    ConservedEquilibriumParameterBlock,
+    EnthalpyBasisError,
+    carbonation_sle,
+    check_enthalpy_consumers,
+)
+
+DATA = Path(__file__).parent / "data" / "mea"
+SHA256 = {
+    "parameters.json": "931ed38d53b889f608e4de5d36dd4208234c4da98731184a7bc488ff01d02610",
+    "request.json": "bc8a03e13efab9a9675a63121c12538dbb9f42a18dbe4ddc7fe6742b6ab6da61",
+    "ideal-calorics.json": "c94d504e68c6dc6e85d3d950cc51422499846729b1a06994b362040be991924a",
+}
+MEA = (
+    "carbon-dioxide", "monoethanolamine", "water", "protonated-monoethanolamine", "carbamate-anion",
+    "bicarbonate-anion", "carbonate-anion", "hydronium-cation", "hydroxide-anion",
+)
+CO2, AMINE, WATER, AMINEH, CARBAMATE, HCO3, CO3, H3O, OH = MEA
+# q = (T, P, u_CO2, u_MEA, u_water) and the direct native SystemEnthalpy there (Engine test E1, H_ANCHOR).
+R_Q0 = (353.15, 45000.0, 0.358, 1.0, 7.929776437398854)
+H_ANCHOR = float.fromhex("-0x1.28afb4ecf2405p+21")  # -2430454.6156964325 J
+# Conserved inventories of R1-R5, each reading 1 on its own feed species: carbon (CO2 basis), amine, and
+# the water equivalent (H2O + H3O+ + OH- + HCO3- + CO3--).
+INVENTORIES = {
+    "CO2": {CO2: 1, CARBAMATE: 1, HCO3: 1, CO3: 1},
+    "MEA": {AMINE: 1, AMINEH: 1, CARBAMATE: 1},
+    "H2O": {WATER: 1, H3O: 1, OH: 1, HCO3: 1, CO3: 1},
+}
+# The li_bicarbonate HeatExchanger duty (W) of test_heat_exchanger_on_liquid_states on main 6e979a5.
+ECONOMIZER_DUTY = 31366.00301665688
+needs_phase_outlet_map = pytest.mark.xfail(
+    not FLASH,
+    strict=True,
+    raises=ValueError,
+    reason="IDAES 2.13.0 Flash has no phase_outlet_map; the pinned ebea0f54 job runs this",
+)
+
+
+@cache
+def mea_reference() -> tuple[Mixture, Any]:
+    """The Engine reference MEA model with its ideal calorics, and target(q, x), the declared L+V problem at q."""
+    request = json.loads((DATA / "request.json").read_text())
+    system = request["reaction_system"]
+    mapping = json.loads((DATA / "parameters.json").read_text())
+    mapping["topology"].setdefault("no_cross_association", []).append({
+        "component_id_a": CO2, "component_id_b": AMINE,
+        "provenance": {"source_id": mapping["document_id"], "locator": "parameters.json: no CO2/MEA edge"},
+    })
+    for family in mapping["model_families"]:
+        if family["kind"] == "electrolyte":
+            family.update(c_shell=1.0, c_dielectric=1.0)
+    calorics = json.loads((DATA / "ideal-calorics.json").read_text())
+    p0, components = calorics["reference_pressure_pa"], calorics["components"]
+    intervals: list[list[IdealInterval]] = [[] for _ in MEA]
+    for name in (CO2, WATER):
+        lower, upper = components[name]["range_k"]
+        form = IdealShomate(tuple(components[name]["coefficients"]), components[name]["formation_enthalpy_j_per_mol"])
+        intervals[MEA.index(name)] = [IdealInterval(lower, upper, True, True, IdealCorrelation(form, p0))]
+    amine = components[AMINE]  # Cp(T) re-centred on the h = s = 0 anchor
+    centre = amine["enthalpy_entropy_anchor_k"]
+    shifted = [
+        sum(a * math.comb(j, k) * centre ** (j - k) for j, a in enumerate(amine["coefficients"]) if j >= k)
+        for k in range(4)
+    ]
+    lower, upper = amine["range_k"]
+    intervals[1] = [IdealInterval(lower, upper, True, True, IdealCorrelation(IdealPolynomial(shifted, centre, 0.0, 0.0), p0))]
+    model = Mixture(Parameters.from_mapping(mapping), thermochemistry=ThermochemistryRecord(p0, intervals))
+    keys = ("a", "b", "c", "d", "reference_temperature", "temperature_min", "temperature_max", "standard_state_id")
+    reactions = [
+        eq.Reaction(
+            dict(zip(MEA, r["stoichiometry"], strict=True)),
+            name=r["reaction_id"],
+            correlation=eq.ReactionLogPolynomial(*(r["engine_correlation"][k] for k in keys)),
+            reference=eq.ReactionReference(
+                getattr(eq.ReferenceSourceBasis, r["engine_reference"]["source_basis"]),
+                reference_pressure_pa=r["engine_reference"]["reference_pressure_pa"],
+            ),
+        )
+        for r in system["engine_reactions"]
+    ]
+    ratios = dict(zip(MEA[:2] + MEA[3:], (0.125, 0.125, 0.625, 0.25, 0.125, 0.125, 0.125, 0.125), strict=True))
+    reference = eq.NeutralReference(solvent=WATER, solute_molality_ratios=ratios, standard_molality_mol_per_kg=1.0)
+
+    def target(q: Any, liquid: Any, vapor: Any) -> eq.Problem:
+        return eq.Problem(
+            T=q[0], P=q[1], row_tolerance=1e-10, topology_declared=True, reactions=reactions,
+            neutral_reference=reference,
+            feed=eq.Amounts(dict(zip(MEA, (*q[2:], *[0.0] * 6), strict=True))),
+            phases=[
+                eq.Phase("L", kind="liquid", support=MEA, amount=eq.Free(), composition_guess=list(liquid)),
+                eq.Phase("V", kind="vapor", support=MEA[:3], amount=eq.Free(), composition_guess=list(vapor)),
+            ],
+        )
+
+    guess = request["continuation"]["state"]["phases"][0]["mole_fractions"]
+    x = eq.solve_equilibrium(model, target(R_Q0, guess, (0.01, 0.002, 0.988))).mole_fractions
+    C = len(MEA)
+    return model, lambda q: target(q, x[:C], x[C:C + 3])  # both phases guess the anchor's solution
+
+
+def mea_options() -> dict[str, Any]:
+    model, target = mea_reference()
+    return {
+        "model": model,
+        "problem": target(R_Q0),
+        "inventories": INVENTORIES,
+        "engine_controls": tuple(INVENTORIES),
+        "feed_matrix": {j: [float(j == s) for s in (CO2, AMINE, WATER)] for j in MEA},
+        "phases": {"L": "Liq", "V": "Vap"},
+        "identity_component": AMINE,
+        "minimum_gap": 0.01,
+        "continuation": eq.Continuation(initial_step=0.25, minimum_step=1e-3, max_steps=64, max_retries_per_step=8),
+        "enthalpy": "system",
+    }
+
+
+def flowsheet(**options: Any) -> Any:
+    m = pe.ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.params = ConservedEquilibriumParameterBlock(**options)
+    return m
+
+
+def direct_enthalpy(T: float) -> float:
+    """H_sys at (T, R_Q0 pressure and feed) from solve_equilibrium and solved_state_actions, not the ASL callback."""
+    model, target = mea_reference()
+    problem = target((T, *R_Q0[1:]))
+    central = eq.solve_equilibrium(model, problem)
+    assert central.success, central.message
+    request = eq.SolvedStateActionRequest(
+        [eq.SolvedStateObservable(eq.SolvedStateObservableKind.SystemEnthalpy)],
+        [eq.SolvedStateActionDirection(0.0, 0.0, [0.0] * len(MEA), [0.0] * len(model.active_parameter_values))],
+    )
+    (result,) = eq.solved_state_actions(eq.compile_problem(model, problem), central, request).results
+    assert result.value is not None
+    return float(result.value)
+
+
+def feed(port: Any, T: float) -> None:
+    """Fix an inlet port (or a state block's state variables) at the R_Q0 feed, T and pressure."""
+    for k, n in zip(INVENTORIES, R_Q0[2:], strict=True):
+        port.flow_mol_comp[0, k].fix(n)
+    port.temperature[0].fix(T)
+    port.pressure[0].fix(R_Q0[1])
+
+
+def test_vendored_mea_inputs_match_engine_v022() -> None:
+    for name, digest in SHA256.items():
+        assert hashlib.sha256((DATA / name).read_bytes()).hexdigest() == digest, name
+
+
+def test_mea_record_reproduces_the_engine_anchor() -> None:
+    m = flowsheet(**mea_options())
+    params = m.fs.params
+    callback = PropertyExternalFunction(library=str(asl_library()), function="epcsaft_equilibrium_system_enthalpy")
+    got = callback.evaluate([*R_Q0, *params.config.model.active_parameter_values, params.record])
+    assert got == pytest.approx(H_ANCHOR, rel=1e-10, abs=0.0)
+    assert direct_enthalpy(R_Q0[0]) == pytest.approx(H_ANCHOR, rel=1e-10, abs=0.0)
+
+
+def test_heater_duty_is_the_direct_system_enthalpy_change() -> None:
+    T_out = 353.65
+    m = flowsheet(**mea_options())
+    m.fs.heater = Heater(property_package=m.fs.params, has_phase_equilibrium=True)
+    feed(m.fs.heater.inlet, R_Q0[0])
+    m.fs.heater.outlet.temperature[0].fix(T_out)
+    assert degrees_of_freedom(m) == 0
+    m.fs.heater.initialize()
+    result = pe.SolverFactory("ipopt").solve(m, options={"tol": 1e-10})
+    pe.assert_optimal_termination(result)
+    expected = direct_enthalpy(T_out) - direct_enthalpy(R_Q0[0])
+    assert pe.value(m.fs.heater.heat_duty[0]) == pytest.approx(expected, rel=1e-8, abs=0.0)
+    assert pe.value(m.fs.heater.control_volume.properties_in[0].enth_flow) == pytest.approx(H_ANCHOR, rel=1e-10)
+    check_enthalpy_consumers(m)
+    assert_units_consistent(m)
+
+
+@needs_phase_outlet_map
+def test_pinned_ideal_separation_flash_passes_the_audit() -> None:
+    from idaes.models.unit_models import Flash  # type: ignore[import-untyped]
+
+    m = flowsheet(**mea_options())
+    m.fs.flash = Flash(
+        property_package=m.fs.params,
+        phase_outlet_map={"Liq": "liq_outlet", "Vap": "vap_outlet"},
+        ideal_separation=True,
+    )
+    for port in (m.fs.flash.liq_outlet, m.fs.flash.vap_outlet):
+        assert "enth_flow" not in port.vars
+    feed(m.fs.flash.inlet, R_Q0[0])
+    m.fs.flash.heat_duty.fix(0)
+    m.fs.flash.deltaP.fix(0)
+    assert degrees_of_freedom(m) == 0
+    check_enthalpy_consumers(m)
+    m.fs.flash.initialize()
+    pe.assert_optimal_termination(pe.SolverFactory("ipopt").solve(m, options={"tol": 1e-10}))
+    # Adiabatic at an equilibrium inlet: the outlet stays at T_in and the two ports partition the inventories.
+    assert pe.value(m.fs.flash.control_volume.properties_out[0].temperature) == pytest.approx(R_Q0[0], abs=1e-8)
+    for k, n in zip(INVENTORIES, R_Q0[2:], strict=True):
+        split = sum(pe.value(port.flow_mol_comp[0, k]) for port in (m.fs.flash.liq_outlet, m.fs.flash.vap_outlet))
+        assert split == pytest.approx(n, rel=1e-10)
+
+
+def test_enthalpy_split_and_molar_enthalpy_consumers_are_refused() -> None:
+    m = flowsheet(**mea_options())
+    m.fs.split = Separator(
+        property_package=m.fs.params,
+        outlet_list=["a", "b"],
+        split_basis=SplittingType.totalFlow,
+        energy_split_basis=EnergySplittingType.enthalpy_split,
+    )
+    with pytest.raises(EnthalpyBasisError, match="molar_enthalpy_splitting_eqn"):
+        check_enthalpy_consumers(m)
+    feed(m.fs.split.inlet, R_Q0[0])
+    with pytest.raises(EnthalpyBasisError, match="molar_enthalpy_splitting_eqn"):
+        m.fs.split.mixed_state.initialize()
+    with pytest.raises(EnthalpyBasisError, match="enth_mol"):
+        m.fs.equal = Separator(
+            property_package=m.fs.params,
+            outlet_list=["a", "b"],
+            energy_split_basis=EnergySplittingType.equal_molar_enthalpy,
+        )
+    state = m.fs.split.mixed_state[0]
+    for missing in ("enth_mol", "enth_mol_phase", "enth_flow_phase"):
+        assert state.is_property_constructed(missing) is False
+        assert hasattr(state, missing) is False
+        assert getattr(state, missing, None) is None
+        with pytest.raises(EnthalpyBasisError, match=missing):
+            getattr(state, missing)
+
+
+@pytest.mark.parametrize("package", ["li_bicarbonate", "carbonation"])
+def test_records_without_thermochemistry_refuse_the_option(package: str) -> None:
+    if package == "li_bicarbonate":
+        options = vlse(293.15, 5e5)
+    else:
+        options = carbonation_sle(*carbonation_model(), temperature=343.15)
+    with pytest.raises(EnthalpyBasisError, match="missing_thermochemistry"):
+        flowsheet(**options | {"enthalpy": "system"})
+
+
+def test_li_bicarbonate_economizer_duty_is_unchanged() -> None:
+    m = flowsheet(**vlse(293.15, 5e5))
+    params = m.fs.params
+    m.fs.hx = hx = HeatExchanger(hot_side={"property_package": params}, cold_side={"property_package": params})
+    for port, temperature, scale in ((hx.hot_side_inlet, 363.15, 0.8), (hx.cold_side_inlet, 293.15, 1.0)):
+        for k, amount in params.anchor.items():
+            port.flow_mol_comp[0, k].fix(scale * amount)
+        port.temperature.fix(temperature)
+        port.pressure.fix(1e5)
+    hx.overall_heat_transfer_coefficient.fix(1000)
+    hx.area.fix(0.5)
+    hx.initialize()
+    pe.assert_optimal_termination(pe.SolverFactory("ipopt").solve(m, options={"tol": 1e-10}))
+    assert pe.value(hx.heat_duty[0]) == pytest.approx(ECONOMIZER_DUTY, rel=1e-12, abs=0.0)

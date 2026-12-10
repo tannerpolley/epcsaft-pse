@@ -13,6 +13,11 @@ true phase and solid amounts in ``flow_mol_phase_comp_true`` through an
 equilibrium-mode ``EpcsaftBlock``. A package with one liquid and one free solid
 chooses the saturated or undersaturated branch at ``initialize()`` from the liquid
 saturation index; ``check_saturation_branch`` re-checks that choice after a solve.
+
+With ``enthalpy="system"`` a state carries the record's total system enthalpy as
+``enth_flow`` (W, one 1 s batch) on the package's liquid phase. It is a total
+balance only: no molar or per-phase enthalpy exists, and ``check_enthalpy_consumers``
+refuses every consumer but a control-volume or mixer total enthalpy balance.
 """
 
 from collections.abc import Mapping
@@ -21,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
+from epcsaft.idaes import PropertyExternalFunction, asl_library
 from idaes.core import (  # type: ignore[import-untyped]
     Component,
     EnergyBalanceType,
@@ -34,13 +40,17 @@ from idaes.core import (  # type: ignore[import-untyped]
     VaporPhase,
     declare_process_block_class,
 )
+from idaes.core.base.control_volume0d import ControlVolume0DBlockData  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.exceptions import PropertyNotSupportedError  # type: ignore[import-untyped]
 from idaes.core.util.initialization import (  # type: ignore[import-untyped]
     fix_state_vars,
     revert_state_vars,
 )
+from idaes.models.unit_models.mixer import MixerData  # type: ignore[import-untyped]
+from pyomo.common.collections import ComponentMap  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
 from pyomo.environ import Constraint, Expression, Param, Var, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 
@@ -76,10 +86,45 @@ _G1 = (
 )
 _KINDS = {"liquid": LiquidPhase, "vapor": VaporPhase}
 _POSITIVE_FLOOR = 1e-20  # as EpcsaftBlock ion_floor: a strictly positive bound for a divisor
+_ENTHALPY = ("system_enthalpy", None)
+# A system-enthalpy state has no molar or per-phase enthalpy to offer.
+_NO_ENTHALPY = frozenset({"enth_mol", "enth_mol_phase", "enth_flow_phase"})
+# (unit block type, constraint name) of the only total-balance consumers of enth_flow.
+_ENTHALPY_CONSUMERS = ((ControlVolume0DBlockData, "enthalpy_balances"), (MixerData, "enthalpy_mixing_equations"))
 
 
 class SaturationBranchError(RuntimeError):
     """The solved inlet lies on the other side of saturation from the branch chosen at initialize()."""
+
+
+class EnthalpyBasisError(RuntimeError, AttributeError):
+    """The system-enthalpy basis is missing, or a model consumes it as more than a total balance."""
+
+
+def check_enthalpy_consumers(model: Any) -> None:
+    """Raise EnthalpyBasisError if an active constraint uses a package enth_flow outside a total balance. Read-only.
+
+    Accepted: the state's own defining row, ``ControlVolume0DBlockData.enthalpy_balances`` and
+    ``MixerData.enthalpy_mixing_equations``. A split such as ``Separator(energy_split_basis=enthalpy_split)``
+    would partition the system enthalpy by phase, which the Engine does not define.
+    """
+    owners = ComponentMap()
+    for b in model.block_data_objects(active=True, descend_into=True):
+        if isinstance(b, ConservedEquilibriumStateData) and b.component("enth_flow") is not None:
+            owners[b.enth_flow] = b
+    if not owners:
+        return
+    for row in model.component_data_objects(Constraint, active=True, descend_into=True):
+        users = [owners[v] for v in identify_variables(row.body) if v in owners]
+        if not users or (len(users) == 1 and row is users[0]._enthalpy_row):
+            continue
+        parent, name = row.parent_block(), row.parent_component().local_name
+        if any(isinstance(parent, kind) and name == accepted for kind, accepted in _ENTHALPY_CONSUMERS):
+            continue
+        raise EnthalpyBasisError(
+            f"{row.name} consumes the system enthalpy enth_flow of {users[0].name}. "
+            'enthalpy="system" is a total balance: only enthalpy_balances and enthalpy_mixing_equations may use it'
+        )
 
 
 def salt_coordinate(chloride_mol: Any, water_kg: Any) -> Any:
@@ -216,6 +261,7 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
         ("temperature", "fixed temperature, K, in place of a temperature state variable"),
         ("pressure", "fixed pressure, Pa, in place of a pressure state variable"),
         ("admission", "callable(state) that refuses an inadmissible state at initialize()"),
+        ("enthalpy", 'None (Phase 1 sensible liquid basis) or "system" (the record\'s total system enthalpy)'),
     ):
         CONFIG.declare(_option, ConfigValue(doc=_doc))
     CONFIG.declare(
@@ -328,6 +374,16 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
         self._guard = len(fluids) == 1 and bool(free)
         if self._guard and len(solids) != 1:
             raise ValueError("The saturation branch guard supports one liquid with one free solid")
+        if cfg.enthalpy not in (None, "system"):
+            raise ValueError(f'enthalpy must be None or "system", not {cfg.enthalpy!r}')
+        if cfg.enthalpy == "system":
+            gate = PropertyExternalFunction(
+                library=str(asl_library()), function="epcsaft_equilibrium_system_enthalpy"
+            )
+            try:
+                gate.evaluate([problem.T, problem.P, *anchor_controls, *model.active_parameter_values, self.record])
+            except RuntimeError as error:
+                raise EnthalpyBasisError(f'enthalpy="system": the record has no system enthalpy. {error}') from error
 
         # Phase 1 sensible liquid basis (PrOMMiS native_properties), used only with a live temperature.
         self.cp_vol_liq = Param(initialize=4.18, units=u.MJ / u.m**3 / u.K, doc="Volumetric heat capacity")
@@ -365,6 +421,8 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
 class _ConservedStateBlock(StateBlock):
     def initialize(self, state_args: Any = None, hold_state: bool = False, **kwargs: Any) -> Any:
         """Fix the state, check charge and admission, choose each branch and seed the equilibrium."""
+        if any(state.component("enth_flow") is not None for state in self.values()):
+            check_enthalpy_consumers(self.model())
         flags = fix_state_vars(self, state_args)
         try:
             for state in self.values():
@@ -403,7 +461,8 @@ class ConservedEquilibriumStateData(StateBlockData):
             self.pressure = Var(units=u.Pa, initialize=problem.P, bounds=(0, None))
         else:
             self.pressure = Param(initialize=cfg.pressure, units=u.Pa)
-        if cfg.temperature is None:
+        system = cfg.enthalpy == "system"
+        if cfg.temperature is None and not system:
             cp = u.convert(params.cp_vol_liq * params.vol_mol_liq, to_units=u.J / u.mol / u.K)
             self.enth_mol_phase = Expression(
                 [params._liquid], rule=lambda b, p: cp * (b.temperature - params.temperature_ref)
@@ -426,6 +485,29 @@ class ConservedEquilibriumStateData(StateBlockData):
             j: sum((a * self.flow_mol_comp[c] for a, c in zip(row, params._controls, strict=True) if a), 0 * RATE)
             for j, row in zip(params._ids, params._matrix, strict=True)
         }
+        state = {"temperature": self.temperature, "pressure": self.pressure}
+        if params._water is not None and (system or self.config.has_phase_equilibrium):
+            # The Engine controls are per kg water, so an Engine-evaluated state needs water > 0.
+            self.flow_mol_comp[params._water[0]].setlb(_POSITIVE_FLOOR)
+        if system:
+            # Total system enthalpy of one 1 s batch; never a state or port member.
+            self.enth_flow = Var(units=u.W, initialize=0.0, doc="System enthalpy flow")
+            self.system_enthalpy = _ConservedEquilibrium(
+                model=cfg.model,
+                mode="equilibrium",
+                problem=problem,
+                state=state,
+                feed_controls=controls,
+                feed_matrix=params._matrix,
+                identity_component=cfg.identity_component,
+                minimum_gap=cfg.minimum_gap,
+                continuation=cfg.continuation,
+                derivatives=cfg.derivatives,
+                record=params.record,
+                _allow_uneliminated_charge=True,
+                outputs={_ENTHALPY: self.enth_flow if params._water is None else self.enth_flow / self._basis},
+            )
+            self._enthalpy_row = self.system_enthalpy.output_constraints[_ENTHALPY]
         if not self.config.has_phase_equilibrium:
             self.flow_mol_phase_comp = Expression(
                 params.get_phase_component_set(),
@@ -433,10 +515,6 @@ class ConservedEquilibriumStateData(StateBlockData):
             )
             return
 
-        if params._water is not None:
-            # The Engine controls are per kg water, so an equilibrium state needs water > 0.
-            self.flow_mol_comp[params._water[0]].setlb(_POSITIVE_FLOOR)
-        state = {"temperature": self.temperature, "pressure": self.pressure}
         keys: dict[Any, tuple[str, str]] = {}
         for ph in problem.phases:
             for j in ph.support or params._ids:
@@ -507,6 +585,13 @@ class ConservedEquilibriumStateData(StateBlockData):
             # Read-only evaluator: its row stays deactivated, so its Var just mirrors the last value.
             next(iter(self.saturation.outputs.values())).set_value(0.0)
 
+    def __getattr__(self, attr: str) -> Any:
+        if attr in _NO_ENTHALPY and self.params.config.enthalpy == "system":
+            raise EnthalpyBasisError(
+                f'{self.name} has no {attr}: enthalpy="system" defines only the total system enthalpy enth_flow'
+            )
+        return super().__getattr__(attr)
+
     def _projected_flow(self, p: str, k: str) -> Any:
         true = self.flow_mol_phase_comp_true
         return sum((a * true[p, j] for j, a in self.params._inventories[k].items() if (p, j) in true), 0 * RATE)
@@ -544,7 +629,8 @@ class ConservedEquilibriumStateData(StateBlockData):
     def initialize_state(self) -> None:
         """Check charge, Engine-control support and admission, choose the branch and seed."""
         self._check_charge()
-        if not self.config.has_phase_equilibrium:
+        system = self.component("enth_flow") is not None
+        if not (self.config.has_phase_equilibrium or system):
             return
         params = self.params
         for c in params._controls:
@@ -552,6 +638,10 @@ class ConservedEquilibriumStateData(StateBlockData):
                 raise ValueError(f"{self.name}: Engine control {c} = {value(self.flow_mol_comp[c]):g}; {_G1}")
         if params.config.admission is not None:
             params.config.admission(self)
+        if system:
+            self.seed_enthalpy()
+        if not self.config.has_phase_equilibrium:
+            return
         if params._guard:
             self._select_branch(self.saturation_index() > SATURATION_THRESHOLD)
         self.seed_equilibrium()
@@ -589,6 +679,15 @@ class ConservedEquilibriumStateData(StateBlockData):
                 iscale.set_scaling_factor(var, 1 / abs(var.value) if var.value else 1.0)
         self.density.initialize()
 
+    def seed_enthalpy(self) -> None:
+        """Set enth_flow and its scales from the Engine system enthalpy at the current state."""
+        amount = value(self.system_enthalpy._expressions[_ENTHALPY])  # per Engine control basis
+        flow = value(self._basis) * amount
+        self.enth_flow.set_value(flow)
+        self.system_enthalpy._scale(_ENTHALPY, amount)
+        if iscale.get_scaling_factor(self.enth_flow) is None:
+            iscale.set_scaling_factor(self.enth_flow, 1 / abs(flow) if flow else 1.0)
+
     def audit(self) -> dict[str, Any]:
         """Charge residuals, branch and, on the saturated branch, the Engine cold-solve audit."""
         result: dict[str, Any] = {"charge": self.charge_residuals()}
@@ -617,6 +716,8 @@ class ConservedEquilibriumStateData(StateBlockData):
 
     def get_enthalpy_flow_terms(self, p: str) -> Any:
         params = self.params
+        if params.config.enthalpy == "system":
+            return self.enth_flow if p == params._liquid else 0 * u.W
         if params.config.temperature is None:
             if p == params._liquid:
                 flow = sum(self.flow_mol_phase_comp[p, k] for k in params.component_list)
@@ -632,6 +733,6 @@ class ConservedEquilibriumStateData(StateBlockData):
         return MaterialBalanceType.componentTotal
 
     def default_energy_balance_type(self) -> Any:
-        if self.params.config.temperature is None:
+        if self.params.config.temperature is None or self.params.config.enthalpy == "system":
             return EnergyBalanceType.enthalpyTotal
         return EnergyBalanceType.none
