@@ -1,0 +1,1535 @@
+{
+ "schema": "epcsaft-pse/prommis-reference/1",
+ "purpose": "S1 of epcsaft-pse#5 (Design Revision v3): PrOMMiS produced_water reference points at a2d8904, reproduced under the pinned public epcsaft 0.2.2 and checked against the fork's epcsaft 0.2.1 environment. Values are the S2a/S2b comparison targets.",
+ "prommis": {
+  "repository": "tannerpolley/prommis",
+  "branch": "feat/produced-water-native-idaes-props",
+  "commit": "a2d89044ef9902a49910608810cefff0399b18b7",
+  "package": "src/prommis/produced_water",
+  "carbonation_fit": {
+   "path": "src/prommis/produced_water/data/thermodynamics/343_15_k_wang_zhou_fit.json",
+   "sha256": "a030e64b658edb5fb0ded5f51e007763a3a81198bb8e665b512fd1e5f15aadef"
+  }
+ },
+ "engines": {
+  "0.2.2": {
+   "version": "0.2.2",
+   "tag": "v0.2.2",
+   "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+   "wheel": "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl",
+   "wheel_sha256": "969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f",
+   "asl_library_sha256": "bbbf001ac4f4745226ddcf8166aee85ce17e0cd42a14eeac6570703519056c55"
+  },
+  "0.2.1": {
+   "version": "0.2.1",
+   "source": "prommis-lithium mamba environment (rattler-build conda package, no wheel)",
+   "asl_library_sha256": "cc0566688e71fb5faec2214dd0acfcf9885249828f19e67e835a818bcca8e585"
+  }
+ },
+ "environment": {
+  "python": "3.13.18",
+  "pyomo": "6.11.0",
+  "ipopt": "3.13.2 (idaes get-extensions)",
+  "epcsaft_pse": "src at ce4f031 (block/equilibrium/mscontactor identical to installed 0.2.0)",
+  "idaes_targets": {
+   "idaes-2.13.0": "released IDAES 2.13.0: Precipitator, ReactiveElectrolyteFlash, SensibleEconomizer fallbacks",
+   "idaes-ebea0f54": "tannerpolley/idaes-pse ebea0f5442c8339d2732a30cf125d43329e43f08: Flash(phase_outlet_map=...)"
+  },
+  "threads": "OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=MKL_NUM_THREADS=1"
+ },
+ "parity_rule": {
+  "statement": "|a - b| <= rtol*|b| + atol, atol = atol_per_unit_feed * unit total feed amount (sum of inventories into the unit, including water); intensive quantities use atol = 0",
+  "rtol": 1e-08,
+  "atol_per_unit_feed": 1e-10
+ },
+ "definitions": {
+  "carbonation": {
+   "source": "process/carbonation.py EpcsaftCarbonationParameterBlock.solid_mol_kg",
+   "temperature_K": 343.15,
+   "pressure_Pa": 100000.0,
+   "basis": "mol solid Li2CO3 per kg water of the reference feed",
+   "reference_feed_mol_per_kg_water": {
+    "H2O": "1/M_w",
+    "Li": "2*li2co3",
+    "Na": "NaCl + 2*excess",
+    "Cl": "NaCl",
+    "CO3": "excess + li2co3"
+   },
+   "reference_feed": "li2co3 = 0.65, excess = 0.5 (Li = 1.30, C = 1.15 mol/kg)",
+   "anchor_1_mol_kg": "one record anchored at 1 mol/kg NaCl, evaluated at 0, 1, 3, 6",
+   "self_anchored": "a record anchored at each evaluation point (PrOMMiS usage)",
+   "composition_matched": "Li = 0.8 or 1.0 mol/kg (li2co3 = Li/2), excess = 0.5, so C = 0.5 + Li/2; anchored at 1 mol/kg NaCl",
+   "li_grid_fixed_c": "Li = 0.8 or 1.0 mol/kg at C = 1.15 mol/kg (excess = 1.15 - Li/2); the Li grid of Design v3 S2b; anchored at 1 mol/kg NaCl"
+  },
+  "electrolyte_flash": {
+   "source": "native_properties.py EpcsaftElectrolyteStateBlock (has_phase_equilibrium=True)",
+   "anchors": "finishing/finishing.py flashes(): li_bicarbonate case(T, P, interaction=K_FIT, nacl=0.025, kcl=0.0002, extended_temperature=True)",
+   "K_FIT": 0.2872902673678629,
+   "bicarbonation": {
+    "T_K": 293.15,
+    "P_Pa": 500000.0
+   },
+   "decarbonation": {
+    "T_K": 363.15,
+    "P_Pa": "(water_saturation_bar(90) + 0.32) * 1e5"
+   },
+   "exact_anchor_callback": "The record's own anchor is refused by the ASL callback in both 0.2.1 and 0.2.2 ('central result does not match the compiled system'); callback values are taken at water_equivalent x (1 + 1e-12). direct_engine_solve_at_anchor is eq.solve_equilibrium at the exact anchor.",
+   "dens_mol_liq": "epcsaft_pressure_property on the neutral liquid weights, mol/m3",
+   "liquid_volume_m3": "sum of Liq true-species amounts / dens_mol_liq (native_flowsheet.add_native_flash)",
+   "vol_mol_liq_cm3_mol": "1e6 * liquid_volume_m3 / sum Liq inventories (native_flowsheet._set_volume_basis)",
+   "seeding": "flow_mol_phase_comp_true = equilibrium_amount (seed_equilibrium)",
+   "native_flash_test_point": "tests/test_native_flowsheet.py:35-84 test_flash_initialize_and_report inlet (chloride 0.015, carbon 5.0051)"
+  },
+  "nonsx_546": {
+   "test": "src/prommis/produced_water/tests/test_material_finishing.py::test_nonsx_liquor_to_cake",
+   "lines": "86-140",
+   "parameters": {
+    "target_li_mol_kg_water": [
+     0.8,
+     1.0
+    ]
+   },
+   "liquor": "LiquorState(9000/M_w mol/h water, Li 6000, Na 9000, H 1000, Cl 16000 mol/h); NaOH 1000 mol/h neutralizes H, giving Li 6000, Na 10000, Cl 16000",
+   "concentrate": "water = 6000/target kg/h, so NaCl = 2.1333 mol/kg at 0.8 and 2.6667 mol/kg at 1.0",
+   "return": "mother_return_fraction 0.25 to a 50 000 L/h receiver; 0.75 purged",
+   "units": "mol/h and kg/h",
+   "water_molar_mass_kg_mol": 0.018016
+  },
+  "carbonation_return_live": {
+   "test": "src/prommis/produced_water/tests/test_aqueous_return.py::test_live_square_baseline",
+   "lines": "183-208",
+   "basis": "produced_water_flowsheet.build(square_start=True), square solve, 1000 m3/h raw brine; concentrate per raw L, outputs mol/h"
+  },
+  "carbonation_return_ms2_start": {
+   "source": "src/prommis/produced_water/data/mars_hill/results/full_process/MS2_base.json#full_process",
+   "source_sha256": "c8825eba41058d70e8ddf295f75143f6ca951d13e19429ff62ef02451ecada90",
+   "source_engine": "epcsaft 1.3.1 wheel sha256 393e2f0f36e037cba039c5ceb21d6bd2b3786af490a6ba5baeeb33646200a7a1",
+   "replay": "PrOMMiS closed-form carbonation loop (strip_and_carbonation.initialize) at the retained concentrate, recycle and NaCl, with the a2d8904 fit; per L raw brine",
+   "status": "historical initialization start, not a fixture: the a2d8904 fit gives product 0.0077033 vs retained 0.0080762 mol/L and mother Li 0.029923 vs 0.022465 mol/L under both 0.2.1 and 0.2.2"
+  }
+ },
+ "carbonation_return_ms2_start": {
+  "inputs": {
+   "recycle": 0.9,
+   "reactor_water_kg": 0.1839891023853249,
+   "mother_nacl_mol_kg": 2.5027113889906856,
+   "concentrate_mol": {
+    "Li": 0.018398910238532483,
+    "C": 0.0,
+    "Na": 0.027648251960460057,
+    "Cl": 0.04604716219899258,
+    "H2O_kg": 0.018398910238532486
+   }
+  },
+  "retained_outputs": {
+   "product_li2co3_mol": 0.008076189639860343,
+   "carbonation_na2co3_mol": 0.018398910238532483,
+   "ge_li2co3_mol_kg": 0.061050652720369525,
+   "mother_liquor_mol": {
+    "C": 0.10322720598672144,
+    "Li": 0.022465309588117984,
+    "Na": 0.6444607243752504
+   },
+   "mother_purge_mol": {
+    "C": 0.010322720598672142,
+    "Li": 0.002246530958811798,
+    "Na": 0.06444607243752502
+   }
+  }
+ },
+ "results": {
+  "0.2.2": {
+   "reference": {
+    "carbonation": {
+     "composition_matched": {
+      "0.8": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 0.9,
+       "li_mol_kg": 0.8,
+       "solid_mol_kg": {
+        "0.0": 0.29175192609295303,
+        "1.0": 0.30252751784085435,
+        "3.0": 0.3236675399997664,
+        "6.0": 0.34889490904714643
+       }
+      },
+      "1.0": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.0,
+       "li_mol_kg": 1.0,
+       "solid_mol_kg": {
+        "0.0": 0.3917519260929566,
+        "1.0": 0.40252751784084384,
+        "3.0": 0.42366753999976503,
+        "6.0": 0.44889490904715307
+       }
+      }
+     },
+     "li_grid_fixed_c": {
+      "0.8": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.15,
+       "li_mol_kg": 0.8,
+       "solid_mol_kg": {
+        "0.0": 0.29588795310227717,
+        "1.0": 0.3086217604628065,
+        "3.0": 0.330478401559527,
+        "6.0": 0.35469775005417825
+       }
+      },
+      "1.0": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.15,
+       "li_mol_kg": 1.0,
+       "solid_mol_kg": {
+        "0.0": 0.39448040532852946,
+        "1.0": 0.4066252500735197,
+        "3.0": 0.4282440854431519,
+        "6.0": 0.45278753526142085
+       }
+      }
+     },
+     "reference_feed": {
+      "anchor_1_mol_kg": {
+       "0.0": 0.5417519260929641,
+       "1.0": 0.5525275178408473,
+       "3.0": 0.5736675399997581,
+       "6.0": 0.5988949090471466
+      },
+      "self_anchored": {
+       "0.0": 0.5417519260929641,
+       "1.0": 0.5525275178408473,
+       "3.0": 0.5736675399997581,
+       "6.0": 0.5988949090471466
+      }
+     }
+    },
+    "carbonation_return": {
+     "carbonation_na2co3_mol": 0.018398910238532486,
+     "ge_li2co3_mol_kg": 0.08131720370704965,
+     "mother_liquor_mol": {
+      "C": 0.10695603051120714,
+      "Cl": 0.4604716219899259,
+      "Li": 0.029922958637089356,
+      "Na": 0.6444607243752505
+     },
+     "product_li2co3_mol": 0.007703307187411774,
+     "solid_mol_kg": 0.5686827962929504
+    },
+    "electrolyte_flash": {
+     "bicarbonation": {
+      "P_Pa": 500000.0,
+      "T_K": 293.15,
+      "callback_point": "record anchor with water_equivalent x (1 + 1e-12)",
+      "dens_mol_liq_mol_m3": 56256.07978180148,
+      "direct_engine_solve_at_anchor": {
+       "message": "converged: residual 5.6843418860808015e-14 against EQUILIBRIUM_ROW_RESIDUAL 1e-10 after 37 iterations, contraction absent, floor 1.4492101942490754e-10, amplification 0",
+       "molar_densities_mol_m3": [
+        56256.0797818015,
+        210.85774128104828
+       ],
+       "phase_amount_mol": {
+        "Liq": 58.9364176516304,
+        "Vap": 1.658097284342602
+       },
+       "phase_component_mol": {
+        "Liq|bicarbonate-anion": 2.025650876780162,
+        "Liq|carbon-dioxide": 0.3365644153553351,
+        "Liq|carbonate-anion": 0.0033636013638724594,
+        "Liq|chloride-anion": 0.025199999999999983,
+        "Liq|hydronium-cation": 1.5586512874092027e-07,
+        "Liq|hydroxide-anion": 6.434918308479177e-08,
+        "Liq|lithium-cation": 2.032377987991925,
+        "Liq|potassium-cation": 0.00019999999999999987,
+        "Liq|sodium-cation": 0.024999999999999974,
+        "Liq|water": 54.48806054992479,
+        "Vap|bicarbonate-anion": 0.0,
+        "Vap|carbon-dioxide": 1.6506101004966351,
+        "Vap|carbonate-anion": 0.0,
+        "Vap|chloride-anion": 0.0,
+        "Vap|hydronium-cation": 0.0,
+        "Vap|hydroxide-anion": 0.0,
+        "Vap|lithium-cation": 0.0,
+        "Vap|potassium-cation": 0.0,
+        "Vap|sodium-cation": 0.0,
+        "Vap|water": 0.007487183845966807
+       },
+       "solid_amounts_mol": [
+        0.9838110060040367
+       ]
+      },
+      "exact_anchor_callback": "epcsaft_equilibrium:untyped:phase[0].amount[0]: central result does not match the compiled system",
+      "feed_total": 64.55877343818865,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 2.3655788935017483,
+       "Liq|chloride": 0.02519999999999999,
+       "Liq|lithium": 2.0323779879939683,
+       "Liq|potassium": 0.00019999999999999977,
+       "Liq|sodium": 0.02499999999999998,
+       "Liq|water_equivalent": 55.500886254342674,
+       "Sol|carbon": 0.9838110060030155,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 1.967622012006031,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 1.6506101004952787,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 0.007487183845960627
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 2.0256508767822003,
+       "Liq|carbon-dioxide": 0.3365644153556728,
+       "Liq|carbonate-anion": 0.003363601363875051,
+       "Liq|chloride-anion": 0.02519999999999999,
+       "Liq|hydronium-cation": 1.5586512874107163e-07,
+       "Liq|hydroxide-anion": 6.434918308485427e-08,
+       "Liq|lithium-cation": 2.0323779879939683,
+       "Liq|potassium-cation": 0.00019999999999999977,
+       "Liq|sodium-cation": 0.02499999999999998,
+       "Liq|water": 54.48806054997929,
+       "Sol|Li2CO3": 0.9838110060030155,
+       "Vap|carbon-dioxide": 1.6506101004952787,
+       "Vap|water": 0.007487183845960627
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0,
+       "chloride": 0.0252,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.508373438188656
+      },
+      "liquid_volume_m3": 0.0010476453012773725,
+      "solid_li2co3": 0.9838110060030155,
+      "vol_mol_liq_cm3_mol": 17.475538413446245
+     },
+     "decarbonation": {
+      "P_Pa": 102029.76465494183,
+      "T_K": 363.15,
+      "callback_point": "record anchor with water_equivalent x (1 + 1e-12)",
+      "dens_mol_liq_mol_m3": 53909.71434056247,
+      "direct_engine_solve_at_anchor": {
+       "message": "converged: residual 5.1294811440680837e-14 against EQUILIBRIUM_ROW_RESIDUAL 1e-10 after 29 iterations, contraction absent, floor 1.3360111731253306e-10, amplification 0",
+       "molar_densities_mol_m3": [
+        53909.71434056243,
+        34.156794771080264
+       ],
+       "phase_amount_mol": {
+        "Liq": 50.72185418416086,
+        "Vap": 8.396186873645853
+       },
+       "phase_component_mol": {
+        "Liq|bicarbonate-anion": 0.5148746190226648,
+        "Liq|carbon-dioxide": 0.006434150688638284,
+        "Liq|carbonate-anion": 0.014759182972943511,
+        "Liq|chloride-anion": 0.025199999999999407,
+        "Liq|hydronium-cation": 8.655668854293958e-09,
+        "Liq|hydroxide-anion": 5.773452208037821e-05,
+        "Liq|lithium-cation": 0.5444507108347707,
+        "Liq|potassium-cation": 0.0001999999999999953,
+        "Liq|sodium-cation": 0.024999999999999422,
+        "Liq|water": 49.5908777774641,
+        "Vap|bicarbonate-anion": 0.0,
+        "Vap|carbon-dioxide": 2.7361574027334488,
+        "Vap|carbonate-anion": 0.0,
+        "Vap|chloride-anion": 0.0,
+        "Vap|hydronium-cation": 0.0,
+        "Vap|hydroxide-anion": 0.0,
+        "Vap|lithium-cation": 0.0,
+        "Vap|potassium-cation": 0.0,
+        "Vap|sodium-cation": 0.0,
+        "Vap|water": 5.660029470912403
+       },
+       "solid_amounts_mol": [
+        1.727774644582844
+       ]
+      },
+      "exact_anchor_callback": "epcsaft_equilibrium:untyped:phase[0].amount[0]: central result does not match the compiled system",
+      "feed_total": 64.55877343818865,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 0.5360679526848698,
+       "Liq|chloride": 0.025199999999999414,
+       "Liq|lithium": 0.5444507108354034,
+       "Liq|potassium": 0.0001999999999999954,
+       "Liq|sodium": 0.024999999999999408,
+       "Liq|water_equivalent": 49.84834396727607,
+       "Sol|carbon": 1.7277746445825275,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 3.455549289165055,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 2.7361574027331423,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 5.660029470911812
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 0.5148746190232641,
+       "Liq|carbon-dioxide": 0.006434150688645465,
+       "Liq|carbonate-anion": 0.01475918297296024,
+       "Liq|chloride-anion": 0.025199999999999414,
+       "Liq|hydronium-cation": 8.655668854304277e-09,
+       "Liq|hydroxide-anion": 5.773452208044459e-05,
+       "Liq|lithium-cation": 0.5444507108354034,
+       "Liq|potassium-cation": 0.0001999999999999954,
+       "Liq|sodium-cation": 0.024999999999999408,
+       "Liq|water": 49.5908777775199,
+       "Sol|Li2CO3": 1.7277746445825275,
+       "Vap|carbon-dioxide": 2.7361574027331423,
+       "Vap|water": 5.660029470911812
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0,
+       "chloride": 0.0252,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.508373438188656
+      },
+      "liquid_volume_m3": 0.000940866684319528,
+      "solid_li2co3": 1.7277746445825275,
+      "vol_mol_liq_cm3_mol": 18.45587079463081
+     },
+     "native_flash_test_point": {
+      "P_Pa": 500000.0,
+      "T_K": 293.15,
+      "dens_mol_liq_mol_m3": 56249.39454442554,
+      "feed_total": 64.55367343813315,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 2.3742752316460933,
+       "Liq|chloride": 0.014999999999999975,
+       "Liq|lithium": 2.0297396927178353,
+       "Liq|potassium": 0.0001999999999999997,
+       "Liq|sodium": 0.024999999999999974,
+       "Liq|water_equivalent": 55.50090716103519,
+       "Sol|carbon": 0.9851301536410815,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 1.970260307282163,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 1.6456946147128653,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 0.0074662770979250104
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 2.033194698201579,
+       "Liq|carbon-dioxide": 0.33770799046438404,
+       "Liq|carbonate-anion": 0.003372542980130233,
+       "Liq|chloride-anion": 0.014999999999999975,
+       "Liq|hydronium-cation": 1.5587651860006047e-07,
+       "Liq|hydroxide-anion": 6.443255036417374e-08,
+       "Liq|lithium-cation": 2.0297396927178353,
+       "Liq|potassium-cation": 0.0001999999999999997,
+       "Liq|sodium-cation": 0.024999999999999974,
+       "Liq|water": 54.48430954590334,
+       "Sol|Li2CO3": 0.9851301536410815,
+       "Vap|carbon-dioxide": 1.6456946147128653,
+       "Vap|water": 0.0074662770979250104
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0051,
+       "chloride": 0.015,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.50837343813314
+      },
+      "liquid_volume_m3": 0.0010476294930434288,
+      "solid_li2co3": 0.9851301536410815,
+      "vol_mol_liq_cm3_mol": 17.476476093433476
+     }
+    }
+   },
+   "fixtures": {
+    "idaes-2.13.0": {
+     "carbonation_return_live": {
+      "inputs": {
+       "concentrate_mol_per_raw_l": {
+        "C": 2.2758146966455344e-27,
+        "Cl": 0.09019971669506126,
+        "H2O": 4.156063985148251,
+        "Li": 0.07487564875643088,
+        "Na": 0.015324067938630382
+       },
+       "nacl_mol_kg": 1.2046602359130032,
+       "raw_l_h": 1000000
+      },
+      "outputs": {
+       "Na_ppm": 26.30749185772595,
+       "degrees_of_freedom": 0,
+       "gross_mother_mol_h": {
+        "C": 44566.57074212761,
+        "Cl": 90199.71669506129,
+        "H2O": 4156063.9851482552,
+        "Li": 14257.492727824276,
+        "Na": 165075.3654514921
+       },
+       "na2co3_demand_mol_h": 74875.64875643094,
+       "overall_pct": 92.01421198339399,
+       "product_li2co3_mol_h": 30309.0780143033,
+       "purity_pct": 99.993055750334,
+       "total_usd_t": 26638.94330363757
+      }
+     },
+     "idaes_flash_phase_outlet_map": false,
+     "nonsx": {
+      "0.8": {
+       "inputs": {
+        "concentrate_li_mol_kg": 0.8,
+        "concentrate_water_kg_h": 7500.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.0027292928369057967,
+        "cake_liquor_mol_h": {
+         "C": 11.977924284905908,
+         "Cl": 43.66868539049281,
+         "H2O": 1136.1953972465294,
+         "Li": 3.4861522930183444,
+         "Na": 64.13838166728631
+        },
+        "concentrator_vapor_kg_h": 1518.0159999999942,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 174.47979207362056,
+        "entrained_water_kg_h": 20.469696276793474,
+        "gross_mother_mol_h": {
+         "C": 4388.65486434402,
+         "Cl": 16000.000000000033,
+         "H2O": 416296.6252220251,
+         "Li": 1277.3097286880372,
+         "Na": 23500.000000000047
+        },
+        "mother_li_mol_kg": 0.17030796382507152,
+        "nacl_mol_kg": 2.1333333333333364,
+        "product_crystals_li2co3_mol_h": 2361.3451356559826,
+        "purged_mol_h": {
+         "C": 3282.507705044335,
+         "Cl": 11967.248485957156,
+         "H2O": 311370.32236858393,
+         "Li": 955.3676822962641,
+         "Na": 17576.89621374957
+        },
+        "receiver_mol_h": {
+         "C": 1094.1692350147785,
+         "Cl": 3989.082828652385,
+         "H2O": 103790.10745619463,
+         "Li": 318.4558940987547,
+         "Na": 5858.96540458319
+        },
+        "soda_na2co3_mol_h": 6750.000000000004,
+        "solver_termination": "optimal"
+       }
+      },
+      "1.0": {
+       "inputs": {
+        "concentrate_li_mol_kg": 1.0,
+        "concentrate_water_kg_h": 6000.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.003643870559684839,
+        "cake_liquor_mol_h": {
+         "C": 12.673018283472665,
+         "Cl": 58.301928954957496,
+         "H2O": 1213.5448133941513,
+         "Li": 3.482813208836304,
+         "Na": 80.16515231306656
+        },
+        "concentrator_vapor_kg_h": 3018.0159999999964,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 186.35795148102463,
+        "entrained_water_kg_h": 21.863223358109032,
+        "gross_mother_mol_h": {
+         "C": 3477.900237095352,
+         "Cl": 16000.000000000033,
+         "H2O": 333037.3001776201,
+         "Li": 955.8004741907017,
+         "Na": 22000.000000000044
+        },
+        "mother_li_mol_kg": 0.15930007903178353,
+        "nacl_mol_kg": 2.666666666666671,
+        "product_crystals_li2co3_mol_h": 2522.0997629046506,
+        "purged_mol_h": {
+         "C": 2598.9204141089094,
+         "Cl": 11956.273553283807,
+         "H2O": 248867.81652316946,
+         "Li": 714.238245736399,
+         "Na": 16439.876135765233
+        },
+        "receiver_mol_h": {
+         "C": 866.3068047029699,
+         "Cl": 3985.4245177612684,
+         "H2O": 82955.93884105649,
+         "Li": 238.07941524546632,
+         "Na": 5479.958711921744
+        },
+        "soda_na2co3_mol_h": 6000.000000000003,
+        "solver_termination": "optimal"
+       }
+      }
+     }
+    },
+    "idaes-ebea0f54": {
+     "carbonation_return_live": {
+      "inputs": {
+       "concentrate_mol_per_raw_l": {
+        "C": 4.716535480467605e-22,
+        "Cl": 0.09019971669506481,
+        "H2O": 4.156063985148413,
+        "Li": 0.07487564875643382,
+        "Na": 0.015324067938631005
+       },
+       "nacl_mol_kg": 1.2046602359130043,
+       "raw_l_h": 1000000
+      },
+      "outputs": {
+       "Na_ppm": 26.307491857726458,
+       "degrees_of_freedom": 0,
+       "gross_mother_mol_h": {
+        "C": 44566.570742128715,
+        "Cl": 90199.71669506478,
+        "H2O": 4156063.985148413,
+        "Li": 14257.492727823634,
+        "Na": 165075.36545149868
+       },
+       "na2co3_demand_mol_h": 74875.64875643385,
+       "overall_pct": 92.01421198340093,
+       "product_li2co3_mol_h": 30309.078014305094,
+       "purity_pct": 99.993055750334,
+       "total_usd_t": 26638.94330363397
+      }
+     },
+     "idaes_flash_phase_outlet_map": true,
+     "nonsx": {
+      "0.8": {
+       "inputs": {
+        "concentrate_li_mol_kg": 0.8,
+        "concentrate_water_kg_h": 7500.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.0027292928369056528,
+        "cake_liquor_mol_h": {
+         "C": 11.977924284905276,
+         "Cl": 43.66868539049051,
+         "H2O": 1136.1953972464694,
+         "Li": 3.4861522930181605,
+         "Na": 64.13838166728293
+        },
+        "concentrator_vapor_kg_h": 1518.0159999999942,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 174.47979207361135,
+        "entrained_water_kg_h": 20.469696276792394,
+        "gross_mother_mol_h": {
+         "C": 4388.65486434402,
+         "Cl": 16000.000000000033,
+         "H2O": 416296.6252220251,
+         "Li": 1277.3097286880372,
+         "Na": 23500.000000000047
+        },
+        "mother_li_mol_kg": 0.17030796382507152,
+        "nacl_mol_kg": 2.1333333333333364,
+        "product_crystals_li2co3_mol_h": 2361.345135655858,
+        "purged_mol_h": {
+         "C": 3282.507705044336,
+         "Cl": 11967.248485957156,
+         "H2O": 311370.322368584,
+         "Li": 955.3676822962643,
+         "Na": 17576.896213749573
+        },
+        "receiver_mol_h": {
+         "C": 1094.1692350147787,
+         "Cl": 3989.0828286523856,
+         "H2O": 103790.10745619466,
+         "Li": 318.45589409875475,
+         "Na": 5858.965404583191
+        },
+        "soda_na2co3_mol_h": 6750.000000000004,
+        "solver_termination": "optimal"
+       }
+      },
+      "1.0": {
+       "inputs": {
+        "concentrate_li_mol_kg": 1.0,
+        "concentrate_water_kg_h": 6000.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.003643870559684839,
+        "cake_liquor_mol_h": {
+         "C": 12.673018283472665,
+         "Cl": 58.301928954957496,
+         "H2O": 1213.5448133941513,
+         "Li": 3.482813208836304,
+         "Na": 80.16515231306656
+        },
+        "concentrator_vapor_kg_h": 3018.0159999999964,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 186.35795148102463,
+        "entrained_water_kg_h": 21.863223358109032,
+        "gross_mother_mol_h": {
+         "C": 3477.900237095352,
+         "Cl": 16000.000000000033,
+         "H2O": 333037.3001776201,
+         "Li": 955.8004741907017,
+         "Na": 22000.000000000044
+        },
+        "mother_li_mol_kg": 0.15930007903178353,
+        "nacl_mol_kg": 2.666666666666671,
+        "product_crystals_li2co3_mol_h": 2522.0997629046506,
+        "purged_mol_h": {
+         "C": 2598.9204141089094,
+         "Cl": 11956.273553283807,
+         "H2O": 248867.81652316946,
+         "Li": 714.238245736399,
+         "Na": 16439.876135765233
+        },
+        "receiver_mol_h": {
+         "C": 866.3068047029699,
+         "Cl": 3985.4245177612684,
+         "H2O": 82955.93884105649,
+         "Li": 238.07941524546632,
+         "Na": 5479.958711921744
+        },
+        "soda_na2co3_mol_h": 6000.000000000003,
+        "solver_termination": "optimal"
+       }
+      }
+     }
+    }
+   }
+  },
+  "0.2.1": {
+   "reference": {
+    "carbonation": {
+     "composition_matched": {
+      "0.8": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 0.9,
+       "li_mol_kg": 0.8,
+       "solid_mol_kg": {
+        "0.0": 0.29175192609296313,
+        "1.0": 0.3025275178408512,
+        "3.0": 0.3236675399997633,
+        "6.0": 0.34889490904714415
+       }
+      },
+      "1.0": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.0,
+       "li_mol_kg": 1.0,
+       "solid_mol_kg": {
+        "0.0": 0.3917519260929739,
+        "1.0": 0.40252751784084617,
+        "3.0": 0.4236675399997601,
+        "6.0": 0.4488949090471464
+       }
+      }
+     },
+     "li_grid_fixed_c": {
+      "0.8": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.15,
+       "li_mol_kg": 0.8,
+       "solid_mol_kg": {
+        "0.0": 0.29588795310227556,
+        "1.0": 0.30862176046280215,
+        "3.0": 0.33047840155952035,
+        "6.0": 0.35469775005417586
+       }
+      },
+      "1.0": {
+       "anchor_nacl_mol_kg": 1.0,
+       "c_mol_kg": 1.15,
+       "li_mol_kg": 1.0,
+       "solid_mol_kg": {
+        "0.0": 0.3944804053285373,
+        "1.0": 0.40662525007353556,
+        "3.0": 0.42824408544315373,
+        "6.0": 0.4527875352614148
+       }
+      }
+     },
+     "reference_feed": {
+      "anchor_1_mol_kg": {
+       "0.0": 0.5417519260929687,
+       "1.0": 0.5525275178408562,
+       "3.0": 0.5736675399997591,
+       "6.0": 0.5988949090471474
+      },
+      "self_anchored": {
+       "0.0": 0.5417519260929687,
+       "1.0": 0.5525275178408562,
+       "3.0": 0.5736675399997591,
+       "6.0": 0.5988949090471474
+      }
+     }
+    },
+    "carbonation_return": {
+     "carbonation_na2co3_mol": 0.018398910238532483,
+     "ge_li2co3_mol_kg": 0.08131720370706319,
+     "mother_liquor_mol": {
+      "C": 0.10695603051120962,
+      "Cl": 0.4604716219899259,
+      "Li": 0.029922958637094342,
+      "Na": 0.6444607243752504
+     },
+     "product_li2co3_mol": 0.007703307187411525,
+     "solid_mol_kg": 0.5686827962929368
+    },
+    "electrolyte_flash": {
+     "bicarbonation": {
+      "P_Pa": 500000.0,
+      "T_K": 293.15,
+      "callback_point": "record anchor with water_equivalent x (1 + 1e-12)",
+      "dens_mol_liq_mol_m3": 56256.07978180151,
+      "direct_engine_solve_at_anchor": {
+       "message": "converged: residual 5.6843418860808015e-14 against EQUILIBRIUM_ROW_RESIDUAL 1e-10 after 37 iterations, contraction absent, floor 1.449210194249073e-10, amplification 0",
+       "molar_densities_mol_m3": [
+        56256.07978180152,
+        210.8577412810483
+       ],
+       "phase_amount_mol": {
+        "Liq": 58.93641765163046,
+        "Vap": 1.6580972843425852
+       },
+       "phase_component_mol": {
+        "Liq|bicarbonate-anion": 2.0256508767801993,
+        "Liq|carbon-dioxide": 0.3365644153553333,
+        "Liq|carbonate-anion": 0.003363601363871967,
+        "Liq|chloride-anion": 0.025199999999999983,
+        "Liq|hydronium-cation": 1.5586512874093205e-07,
+        "Liq|hydroxide-anion": 6.434918308479183e-08,
+        "Liq|lithium-cation": 2.03237798799196,
+        "Liq|potassium-cation": 0.0001999999999999997,
+        "Liq|sodium-cation": 0.024999999999999974,
+        "Liq|water": 54.488060549924775,
+        "Vap|bicarbonate-anion": 0.0,
+        "Vap|carbon-dioxide": 1.6506101004966187,
+        "Vap|carbonate-anion": 0.0,
+        "Vap|chloride-anion": 0.0,
+        "Vap|hydronium-cation": 0.0,
+        "Vap|hydroxide-anion": 0.0,
+        "Vap|lithium-cation": 0.0,
+        "Vap|potassium-cation": 0.0,
+        "Vap|sodium-cation": 0.0,
+        "Vap|water": 0.0074871838459666185
+       },
+       "solid_amounts_mol": [
+        0.983811006004019
+       ]
+      },
+      "exact_anchor_callback": "epcsaft_equilibrium:untyped:phase[0].amount[0]: central result does not match the compiled system",
+      "feed_total": 64.55877343818865,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 2.365578893501747,
+       "Liq|chloride": 0.02519999999999999,
+       "Liq|lithium": 2.032377987993967,
+       "Liq|potassium": 0.00019999999999999977,
+       "Liq|sodium": 0.02499999999999998,
+       "Liq|water_equivalent": 55.500886254342674,
+       "Sol|carbon": 0.9838110060030159,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 1.9676220120060317,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 1.6506101004952805,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 0.007487183845960669
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 2.0256508767822003,
+       "Liq|carbon-dioxide": 0.3365644153556712,
+       "Liq|carbonate-anion": 0.0033636013638752124,
+       "Liq|chloride-anion": 0.02519999999999999,
+       "Liq|hydronium-cation": 1.5586512874107772e-07,
+       "Liq|hydroxide-anion": 6.434918308485494e-08,
+       "Liq|lithium-cation": 2.032377987993967,
+       "Liq|potassium-cation": 0.00019999999999999977,
+       "Liq|sodium-cation": 0.02499999999999998,
+       "Liq|water": 54.48806054997929,
+       "Sol|Li2CO3": 0.9838110060030159,
+       "Vap|carbon-dioxide": 1.6506101004952805,
+       "Vap|water": 0.007487183845960669
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0,
+       "chloride": 0.0252,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.508373438188656
+      },
+      "liquid_volume_m3": 0.0010476453012773718,
+      "solid_li2co3": 0.9838110060030159,
+      "vol_mol_liq_cm3_mol": 17.475538413446237
+     },
+     "decarbonation": {
+      "P_Pa": 102029.76465494183,
+      "T_K": 363.15,
+      "callback_point": "record anchor with water_equivalent x (1 + 1e-12)",
+      "dens_mol_liq_mol_m3": 53909.714340562496,
+      "direct_engine_solve_at_anchor": {
+       "message": "converged: residual 6.5496482206580281e-14 against EQUILIBRIUM_ROW_RESIDUAL 1e-10 after 29 iterations, contraction absent, floor 1.3360111731253301e-10, amplification 0",
+       "molar_densities_mol_m3": [
+        53909.71434056243,
+        34.15679477108031
+       ],
+       "phase_amount_mol": {
+        "Liq": 50.721854184160264,
+        "Vap": 8.39618687364646
+       },
+       "phase_component_mol": {
+        "Liq|bicarbonate-anion": 0.5148746190226634,
+        "Liq|carbon-dioxide": 0.006434150688637718,
+        "Liq|carbonate-anion": 0.014759182972944124,
+        "Liq|chloride-anion": 0.025199999999999424,
+        "Liq|hydronium-cation": 8.655668854294594e-09,
+        "Liq|hydroxide-anion": 5.7734522080377214e-05,
+        "Liq|lithium-cation": 0.5444507108347695,
+        "Liq|potassium-cation": 0.00019999999999999543,
+        "Liq|sodium-cation": 0.02499999999999941,
+        "Liq|water": 49.5908777774635,
+        "Vap|bicarbonate-anion": 0.0,
+        "Vap|carbon-dioxide": 2.73615740273345,
+        "Vap|carbonate-anion": 0.0,
+        "Vap|chloride-anion": 0.0,
+        "Vap|hydronium-cation": 0.0,
+        "Vap|hydroxide-anion": 0.0,
+        "Vap|lithium-cation": 0.0,
+        "Vap|potassium-cation": 0.0,
+        "Vap|sodium-cation": 0.0,
+        "Vap|water": 5.66002947091301
+       },
+       "solid_amounts_mol": [
+        1.7277746445828446
+       ]
+      },
+      "exact_anchor_callback": "epcsaft_equilibrium:untyped:phase[0].amount[0]: central result does not match the compiled system",
+      "feed_total": 64.55877343818865,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 0.536067952684826,
+       "Liq|chloride": 0.025199999999999417,
+       "Liq|lithium": 0.5444507108353595,
+       "Liq|potassium": 0.00019999999999999518,
+       "Liq|sodium": 0.024999999999999408,
+       "Liq|water_equivalent": 49.848343967275824,
+       "Sol|carbon": 1.7277746445825495,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 3.455549289165099,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 2.7361574027331637,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 5.6600294709120575
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 0.5148746190232203,
+       "Liq|carbon-dioxide": 0.006434150688645242,
+       "Liq|carbonate-anion": 0.014759182972960437,
+       "Liq|chloride-anion": 0.025199999999999417,
+       "Liq|hydronium-cation": 8.655668854305023e-09,
+       "Liq|hydroxide-anion": 5.7734522080440647e-05,
+       "Liq|lithium-cation": 0.5444507108353595,
+       "Liq|potassium-cation": 0.00019999999999999518,
+       "Liq|sodium-cation": 0.024999999999999408,
+       "Liq|water": 49.59087777751967,
+       "Sol|Li2CO3": 1.7277746445825495,
+       "Vap|carbon-dioxide": 2.7361574027331637,
+       "Vap|water": 5.6600294709120575
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0,
+       "chloride": 0.0252,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.508373438188656
+      },
+      "liquid_volume_m3": 0.0009408666843195217,
+      "solid_li2co3": 1.7277746445825495,
+      "vol_mol_liq_cm3_mol": 18.45587079463081
+     },
+     "native_flash_test_point": {
+      "P_Pa": 500000.0,
+      "T_K": 293.15,
+      "dens_mol_liq_mol_m3": 56249.394544425544,
+      "feed_total": 64.55367343813315,
+      "flow_mol_phase_comp": {
+       "Liq|carbon": 2.3742752316460893,
+       "Liq|chloride": 0.014999999999999996,
+       "Liq|lithium": 2.029739692717824,
+       "Liq|potassium": 0.00019999999999999966,
+       "Liq|sodium": 0.024999999999999967,
+       "Liq|water_equivalent": 55.50090716103518,
+       "Sol|carbon": 0.9851301536410871,
+       "Sol|chloride": 0.0,
+       "Sol|lithium": 1.9702603072821743,
+       "Sol|potassium": 0.0,
+       "Sol|sodium": 0.0,
+       "Sol|water_equivalent": 0.0,
+       "Vap|carbon": 1.645694614712864,
+       "Vap|chloride": 0.0,
+       "Vap|lithium": 0.0,
+       "Vap|potassium": 0.0,
+       "Vap|sodium": 0.0,
+       "Vap|water_equivalent": 0.007466277097924984
+      },
+      "flow_mol_phase_comp_true": {
+       "Liq|bicarbonate-anion": 2.033194698201569,
+       "Liq|carbon-dioxide": 0.3377079904643906,
+       "Liq|carbonate-anion": 0.0033725429801295913,
+       "Liq|chloride-anion": 0.014999999999999996,
+       "Liq|hydronium-cation": 1.5587651860007926e-07,
+       "Liq|hydroxide-anion": 6.443255036417325e-08,
+       "Liq|lithium-cation": 2.029739692717824,
+       "Liq|potassium-cation": 0.00019999999999999966,
+       "Liq|sodium-cation": 0.024999999999999967,
+       "Liq|water": 54.48430954590334,
+       "Sol|Li2CO3": 0.9851301536410871,
+       "Vap|carbon-dioxide": 1.645694614712864,
+       "Vap|water": 0.007466277097924984
+      },
+      "inlet_flow_mol_comp": {
+       "carbon": 5.0051,
+       "chloride": 0.015,
+       "lithium": 3.999999999999999,
+       "potassium": 0.00019999999999999996,
+       "sodium": 0.024999999999999994,
+       "water_equivalent": 55.50837343813314
+      },
+      "liquid_volume_m3": 0.0010476294930434286,
+      "solid_li2co3": 0.9851301536410871,
+      "vol_mol_liq_cm3_mol": 17.47647609343348
+     }
+    }
+   },
+   "fixtures": {
+    "idaes-2.13.0": {
+     "carbonation_return_live": {
+      "inputs": {
+       "concentrate_mol_per_raw_l": {
+        "C": 2.2758146522398145e-19,
+        "Cl": 0.09019971669506069,
+        "H2O": 4.15606398514822,
+        "Li": 0.07487564875643035,
+        "Na": 0.015324067938630274
+       },
+       "nacl_mol_kg": 1.204660235913003,
+       "raw_l_h": 1000000
+      },
+      "outputs": {
+       "Na_ppm": 26.307491857725317,
+       "degrees_of_freedom": 0,
+       "gross_mother_mol_h": {
+        "C": 44566.57074212708,
+        "Cl": 90199.7166950606,
+        "H2O": 4156063.985148224,
+        "Li": 14257.492727823766,
+        "Na": 165075.36545149103
+       },
+       "na2co3_demand_mol_h": 74875.64875643037,
+       "overall_pct": 92.01421198339324,
+       "product_li2co3_mol_h": 30309.078014303297,
+       "purity_pct": 99.993055750334,
+       "total_usd_t": 26638.943303637
+      }
+     },
+     "idaes_flash_phase_outlet_map": false,
+     "nonsx": {
+      "0.8": {
+       "inputs": {
+        "concentrate_li_mol_kg": 0.8,
+        "concentrate_water_kg_h": 7500.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.002729292836905753,
+        "cake_liquor_mol_h": {
+         "C": 11.977924284905818,
+         "Cl": 43.66868539049211,
+         "H2O": 1136.1953972465112,
+         "Li": 3.486152293018493,
+         "Na": 64.13838166728529
+        },
+        "concentrator_vapor_kg_h": 1518.0159999999942,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 174.4797920736178,
+        "entrained_water_kg_h": 20.469696276793147,
+        "gross_mother_mol_h": {
+         "C": 4388.654864344057,
+         "Cl": 16000.000000000033,
+         "H2O": 416296.6252220251,
+         "Li": 1277.3097286881123,
+         "Na": 23500.000000000047
+        },
+        "mother_li_mol_kg": 0.17030796382508154,
+        "nacl_mol_kg": 2.1333333333333364,
+        "product_crystals_li2co3_mol_h": 2361.3451356559453,
+        "purged_mol_h": {
+         "C": 3282.5077050443642,
+         "Cl": 11967.248485957156,
+         "H2O": 311370.32236858393,
+         "Li": 955.3676822963204,
+         "Na": 17576.89621374957
+        },
+        "receiver_mol_h": {
+         "C": 1094.169235014788,
+         "Cl": 3989.082828652385,
+         "H2O": 103790.10745619463,
+         "Li": 318.45589409877346,
+         "Na": 5858.96540458319
+        },
+        "soda_na2co3_mol_h": 6750.000000000004,
+        "solver_termination": "optimal"
+       }
+      },
+      "1.0": {
+       "inputs": {
+        "concentrate_li_mol_kg": 1.0,
+        "concentrate_water_kg_h": 6000.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.0036438705596848918,
+        "cake_liquor_mol_h": {
+         "C": 12.673018283472716,
+         "Cl": 58.301928954958356,
+         "H2O": 1213.544813394169,
+         "Li": 3.4828132088360886,
+         "Na": 80.16515231306774
+        },
+        "concentrator_vapor_kg_h": 3018.0159999999964,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 186.35795148102736,
+        "entrained_water_kg_h": 21.86322335810935,
+        "gross_mother_mol_h": {
+         "C": 3477.9002370953153,
+         "Cl": 16000.000000000033,
+         "H2O": 333037.3001776201,
+         "Li": 955.8004741906285,
+         "Na": 22000.000000000044
+        },
+        "mother_li_mol_kg": 0.15930007903177132,
+        "nacl_mol_kg": 2.666666666666671,
+        "product_crystals_li2co3_mol_h": 2522.0997629046874,
+        "purged_mol_h": {
+         "C": 2598.920414108882,
+         "Cl": 11956.273553283807,
+         "H2O": 248867.8165231694,
+         "Li": 714.2382457363443,
+         "Na": 16439.876135765233
+        },
+        "receiver_mol_h": {
+         "C": 866.3068047029607,
+         "Cl": 3985.4245177612684,
+         "H2O": 82955.93884105647,
+         "Li": 238.07941524544813,
+         "Na": 5479.958711921744
+        },
+        "soda_na2co3_mol_h": 6000.000000000003,
+        "solver_termination": "optimal"
+       }
+      }
+     }
+    },
+    "idaes-ebea0f54": {
+     "carbonation_return_live": {
+      "inputs": {
+       "concentrate_mol_per_raw_l": {
+        "C": 8.399001364252406e-30,
+        "Cl": 0.09019971669506206,
+        "H2O": 4.156063985148286,
+        "Li": 0.07487564875643152,
+        "Na": 0.015324067938630536
+       },
+       "nacl_mol_kg": 1.2046602359130043,
+       "raw_l_h": 1000000
+      },
+      "outputs": {
+       "Na_ppm": 26.30749185772419,
+       "degrees_of_freedom": 0,
+       "gross_mother_mol_h": {
+        "C": 44566.570742128206,
+        "Cl": 90199.71669506203,
+        "H2O": 4156063.985148286,
+        "Li": 14257.492727824905,
+        "Na": 165075.36545149362
+       },
+       "na2co3_demand_mol_h": 74875.64875643155,
+       "overall_pct": 92.01421198339509,
+       "product_li2co3_mol_h": 30309.078014303315,
+       "purity_pct": 99.993055750334,
+       "total_usd_t": 26638.943303637654
+      }
+     },
+     "idaes_flash_phase_outlet_map": true,
+     "nonsx": {
+      "0.8": {
+       "inputs": {
+        "concentrate_li_mol_kg": 0.8,
+        "concentrate_water_kg_h": 7500.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.0027292928369060726,
+        "cake_liquor_mol_h": {
+         "C": 11.977924284907221,
+         "Cl": 43.66868539049723,
+         "H2O": 1136.1953972466445,
+         "Li": 3.486152293018902,
+         "Na": 64.1383816672928
+        },
+        "concentrator_vapor_kg_h": 1518.0159999999942,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 174.47979207363824,
+        "entrained_water_kg_h": 20.469696276795545,
+        "gross_mother_mol_h": {
+         "C": 4388.654864344057,
+         "Cl": 16000.000000000033,
+         "H2O": 416296.6252220251,
+         "Li": 1277.3097286881123,
+         "Na": 23500.000000000047
+        },
+        "mother_li_mol_kg": 0.17030796382508154,
+        "nacl_mol_kg": 2.1333333333333364,
+        "product_crystals_li2co3_mol_h": 2361.345135656222,
+        "purged_mol_h": {
+         "C": 3282.5077050443624,
+         "Cl": 11967.248485957152,
+         "H2O": 311370.3223685839,
+         "Li": 955.36768229632,
+         "Na": 17576.896213749566
+        },
+        "receiver_mol_h": {
+         "C": 1094.1692350147875,
+         "Cl": 3989.0828286523833,
+         "H2O": 103790.10745619462,
+         "Li": 318.45589409877334,
+         "Na": 5858.9654045831885
+        },
+        "soda_na2co3_mol_h": 6750.000000000004,
+        "solver_termination": "optimal"
+       }
+      },
+      "1.0": {
+       "inputs": {
+        "concentrate_li_mol_kg": 1.0,
+        "concentrate_water_kg_h": 6000.0,
+        "liquor_after_neutralization_mol_h": {
+         "Cl": 16000.0,
+         "Li": 6000.0,
+         "Na": 10000.0
+        },
+        "liquor_mol_h": {
+         "Cl": 16000.0,
+         "H": 1000.0,
+         "Li": 6000.0,
+         "Na": 9000.0
+        },
+        "liquor_water_kg_h": 9000.0,
+        "mother_return_fraction": 0.25,
+        "naoh_mol_h": 1000.0000000000009,
+        "raw_l_h": 100000,
+        "receiver_l_h": 50000
+       },
+       "outputs": {
+        "cake_draw_fraction": 0.003643870559684893,
+        "cake_liquor_mol_h": {
+         "C": 12.673018283472722,
+         "Cl": 58.30192895495837,
+         "H2O": 1213.5448133941695,
+         "Li": 3.4828132088360895,
+         "Na": 80.16515231306776
+        },
+        "concentrator_vapor_kg_h": 3018.0159999999964,
+        "degrees_of_freedom": 0,
+        "dry_lce_kg_h": 186.35795148102738,
+        "entrained_water_kg_h": 21.86322335810936,
+        "gross_mother_mol_h": {
+         "C": 3477.9002370953153,
+         "Cl": 16000.000000000033,
+         "H2O": 333037.3001776201,
+         "Li": 955.8004741906285,
+         "Na": 22000.000000000044
+        },
+        "mother_li_mol_kg": 0.15930007903177132,
+        "nacl_mol_kg": 2.666666666666671,
+        "product_crystals_li2co3_mol_h": 2522.099762904688,
+        "purged_mol_h": {
+         "C": 2598.920414108882,
+         "Cl": 11956.273553283807,
+         "H2O": 248867.8165231694,
+         "Li": 714.2382457363443,
+         "Na": 16439.876135765233
+        },
+        "receiver_mol_h": {
+         "C": 866.3068047029607,
+         "Cl": 3985.4245177612684,
+         "H2O": 82955.93884105647,
+         "Li": 238.07941524544813,
+         "Na": 5479.958711921744
+        },
+        "soda_na2co3_mol_h": 6000.000000000003,
+        "solver_termination": "optimal"
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "parity_0_2_2_vs_0_2_1": {
+  "reference/carbonation/composition_matched": {
+   "values": 14,
+   "max_abs_diff": 1.7263968032921184e-14,
+   "max_rel_diff": 4.4068623235879007e-14,
+   "within_parity": true
+  },
+  "reference/carbonation/li_grid_fixed_c": {
+   "values": 14,
+   "max_abs_diff": 1.587618925213974e-14,
+   "max_rel_diff": 3.9043786014932995e-14,
+   "within_parity": true
+  },
+  "reference/carbonation/reference_feed": {
+   "values": 8,
+   "max_abs_diff": 8.881784197001252e-15,
+   "max_rel_diff": 1.607482688230464e-14,
+   "within_parity": true
+  },
+  "reference/carbonation_return": {
+   "values": 8,
+   "max_abs_diff": 1.354472090042691e-14,
+   "max_rel_diff": 1.6661438230165156e-13,
+   "within_parity": true
+  },
+  "reference/electrolyte_flash": {
+   "values": 182,
+   "max_abs_diff": 2.9103830456733704e-11,
+   "max_rel_diff": 1.9031564308981925e-13,
+   "within_parity": true
+  },
+  "fixtures/idaes-2.13.0/carbonation_return_live": {
+   "values": 19,
+   "max_abs_diff": 3.119930624961853e-08,
+   "max_rel_diff": 0.9999999899999998,
+   "within_parity": true
+  },
+  "fixtures/idaes-2.13.0/nonsx": {
+   "values": 86,
+   "max_abs_diff": 7.503331289626658e-11,
+   "max_rel_diff": 7.666319656025426e-14,
+   "within_parity": true
+  },
+  "fixtures/idaes-ebea0f54/carbonation_return_live": {
+   "values": 19,
+   "max_abs_diff": 1.2712553143501282e-07,
+   "max_rel_diff": 56155907.01713631,
+   "within_parity": true
+  },
+  "fixtures/idaes-ebea0f54/nonsx": {
+   "values": 86,
+   "max_abs_diff": 3.637978807091713e-10,
+   "max_rel_diff": 2.12735680519389e-13,
+   "within_parity": true
+  }
+ },
+ "prommis_tests_under_0_2_2": {
+  "idaes-2.13.0": {
+   "summary": "24 passed, 6 skipped, 3 warnings",
+   "tests": {
+    "tests/test_material_finishing.py::test_nonsx_liquor_to_cake[0.8]": "PASSED",
+    "tests/test_material_finishing.py::test_nonsx_liquor_to_cake[1.0]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units0-50000]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units1-raw_l_h1]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units2-raw_l_h2]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units3-raw_l_h3]": "PASSED",
+    "tests/test_material_finishing.py::test_domain_check_is_independent_of_lithium_target": "PASSED",
+    "tests/test_material_finishing.py::test_liquor_qualification_evidence": "PASSED",
+    "tests/test_material_finishing.py::test_cake_finishes_without_sx[False]": "PASSED",
+    "tests/test_material_finishing.py::test_cake_finishes_without_sx[True]": "PASSED",
+    "tests/test_material_finishing.py::test_sodium_floor_is_checked_before_building_flash[0-zero_finishing_sodium_feed]": "PASSED",
+    "tests/test_material_finishing.py::test_sodium_floor_is_checked_before_building_flash[1e-12-sodium_lower_bound_conflict]": "PASSED",
+    "tests/test_material_finishing.py::test_full_displacement_removes_flash_k_and_cl": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_cake_washer": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_ion_exchange_polisher": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_sensible_economizer[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_sensible_economizer[baseline]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_carbonate_product_dryer[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_carbonate_product_dryer[baseline]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_initialize": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_liquor_species_required": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_matches_finishing_flowsheet[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_matches_finishing_flowsheet[baseline]": "PASSED",
+    "tests/test_aqueous_return.py::test_live_square_baseline": "PASSED",
+    "[1]": "SKIPPED",
+    "[4]": "SKIPPED",
+    "skipped:tests/test_native_flowsheet.py": "SKIPPED x1"
+   }
+  },
+  "idaes-ebea0f54": {
+   "summary": "30 passed, 5 warnings",
+   "tests": {
+    "tests/test_material_finishing.py::test_nonsx_liquor_to_cake[0.8]": "PASSED",
+    "tests/test_material_finishing.py::test_nonsx_liquor_to_cake[1.0]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units0-50000]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units1-raw_l_h1]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units2-raw_l_h2]": "PASSED",
+    "tests/test_material_finishing.py::test_normalized_return_links_hourly_moles_to_receiver_units[receiver_units3-raw_l_h3]": "PASSED",
+    "tests/test_material_finishing.py::test_domain_check_is_independent_of_lithium_target": "PASSED",
+    "tests/test_material_finishing.py::test_liquor_qualification_evidence": "PASSED",
+    "tests/test_material_finishing.py::test_cake_finishes_without_sx[False]": "PASSED",
+    "tests/test_material_finishing.py::test_cake_finishes_without_sx[True]": "PASSED",
+    "tests/test_material_finishing.py::test_sodium_floor_is_checked_before_building_flash[0-zero_finishing_sodium_feed]": "PASSED",
+    "tests/test_material_finishing.py::test_sodium_floor_is_checked_before_building_flash[1e-12-sodium_lower_bound_conflict]": "PASSED",
+    "tests/test_material_finishing.py::test_full_displacement_removes_flash_k_and_cl": "PASSED",
+    "tests/test_native_flowsheet.py::test_flash_initialize_and_report": "PASSED",
+    "tests/test_native_flowsheet.py::test_heat_exchanger_on_liquid_states": "PASSED",
+    "tests/test_native_flowsheet.py::test_full_plant[square-expected0]": "PASSED",
+    "tests/test_native_flowsheet.py::test_full_plant[optimum-expected1]": "PASSED",
+    "tests/test_native_flowsheet.py::test_full_plant[return-expected2]": "PASSED",
+    "tests/test_native_flowsheet.py::test_full_plant[custom-expected3]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_cake_washer": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_ion_exchange_polisher": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_sensible_economizer[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_sensible_economizer[baseline]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_carbonate_product_dryer[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_carbonate_product_dryer[baseline]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_initialize": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_liquor_species_required": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_matches_finishing_flowsheet[optimum]": "PASSED",
+    "unit_models/tests/test_carbonate_finishing_units.py::test_matches_finishing_flowsheet[baseline]": "PASSED",
+    "tests/test_aqueous_return.py::test_live_square_baseline": "PASSED"
+   }
+  }
+ },
+ "prommis_tests_under_0_2_1": {
+  "idaes-2.13.0": "24 passed, 6 skipped, 3 warnings",
+  "idaes-ebea0f54": "30 passed, 5 warnings"
+ }
+}
