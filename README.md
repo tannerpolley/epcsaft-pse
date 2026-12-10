@@ -321,10 +321,15 @@ Reaktoro, and native ePC-SAFT.
 
 The examples read Engine packets and reference inputs at run time, not at
 import. They look in `EPCSAFT_PACKETS_DIR` for packets and in
-`EPCSAFT_SOURCE_DIR` for an epcsaft checkout or extracted source distribution
-(`epcsaft-<version>.tar.gz`) at the installed version.
-Without either, a local wheel pin supplies the files fetched beside it, and
-PyPI or Conda installs fall back to `epcsaft.installed_packet_root()`.
+`EPCSAFT_SOURCE_DIR` for an epcsaft checkout or extracted GitHub release
+archive (`epcsaft-<version>.tar.gz` from the matching `v<version>` tag on
+[tannerpolley/epcsaft releases](https://github.com/tannerpolley/epcsaft/releases/tag/v0.2.2)).
+The public `epcsaft` PyPI wheel and PyPI sdist do not ship these example
+packets or `engine/` reference files, so PyPI wheel users must extract the
+GitHub release archive and set `EPCSAFT_SOURCE_DIR` before running the
+examples. Without either variable, a local wheel pin supplies the files
+fetched beside it, and installed packages fall back to
+`epcsaft.installed_packet_root()`.
 
 ## Maintainer setup
 

@@ -43,11 +43,11 @@ for module in pkgutil.walk_packages(examples.__path__, examples.__name__ + "."):
     assert result.returncode == 0, result.stderr
 
 
-def test_local_wheel_pin(clean: pytest.MonkeyPatch) -> None:
-    wheel = engine.provenance()[0]
-    assert isinstance(wheel, Path)
-    assert engine_source_root() == wheel.parent
-    assert packet_root() == wheel.parent / "data" / "packets"
+def test_local_wheel_pin(clean: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "epcsaft-0.2.2.whl"
+    clean.setattr(engine, "provenance", lambda: (wheel, "0" * 64))
+    assert engine_source_root() == tmp_path
+    assert packet_root() == tmp_path / "data" / "packets"
 
 
 def test_installed_engine(clean: pytest.MonkeyPatch, tmp_path: Path) -> None:
