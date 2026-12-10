@@ -259,6 +259,13 @@ def test_enthalpy_split_and_molar_enthalpy_consumers_are_refused() -> None:
             outlet_list=["a", "b"],
             energy_split_basis=EnergySplittingType.equal_molar_enthalpy,
         )
+    state = m.fs.split.mixed_state[0]
+    for missing in ("enth_mol", "enth_mol_phase", "enth_flow_phase"):
+        assert state.is_property_constructed(missing) is False
+        assert hasattr(state, missing) is False
+        assert getattr(state, missing, None) is None
+        with pytest.raises(EnthalpyBasisError, match=missing):
+            getattr(state, missing)
 
 
 @pytest.mark.parametrize("package", ["li_bicarbonate", "carbonation"])

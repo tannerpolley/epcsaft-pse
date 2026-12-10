@@ -41,27 +41,53 @@ _G1 = (
 
 
 def _inlet_enthalpy(
-    stage: Any, name: str, state: Any, phase: str, model: Mixture, names: Mapping[str, str], counter_ion: str | None
+    stage: Any,
+    name: str,
+    state: Any,
+    phase: str,
+    model: Mixture,
+    names: Mapping[str, str],
+    counter_ion: str | None,
+    *,
+    derivatives: str = "exact",
+    charge_tolerance: float | None = None,
 ) -> Any:
-    """Σ_j n_j h_row1(T_in, P_in, x_in) of one inlet liquid, W, over the species present in it.
+    """Σ_j n_j h_row1(T_in, P_in, x_in) of one inlet liquid, W, on the full model record.
 
-    A species fixed at exact zero, or outside the stream, enters the record as the constant 0 (a structural
-    zero): it is not a coordinate, so the record has derivatives on its live T, P and present species.
+    A species fixed at exact zero, or outside the stream, enters the full model record as the constant 0
+    (a structural zero): it is not a coordinate, so live T, P and neutral species have derivatives.
+    On an electrolyte model, combining a structurally zero ion with a live ion is refused at build time
+    (Engine G1, tannerpolley/epcsaft#516).
     """
     for attr in ("temperature", "pressure"):
         if getattr(state, attr, None) is None:
             raise ValueError(f"{state.name} needs {attr} for the energy=True inlet enthalpy")
+    charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
     flows, present = {}, set()
+    zero_ions, live_ions = [], []
     for j in names:
         term = u.convert(state.get_material_flow_terms(phase, j), _MOLAR_FLOW) if j in state.component_list else None
         live = term is not None and any(True for _ in identify_variables(term, include_fixed=False))
+        charged = charges[names[j]] != 0
         if term is not None and value(term) != 0:
             flows[j] = term
             present.add(j)
+            if charged and live:
+                live_ions.append(j)
         elif live:
             raise ValueError(f"{state.name}: present free species {j} is initialized at 0; {_G1}")
         else:
             flows[j] = 0 * _MOLAR_FLOW
+            if charged:
+                zero_ions.append(j)
+    if zero_ions and live_ions:
+        raise ValueError(
+            f"{state.name}: structurally zero ion(s) {sorted(zero_ions)} with live ion(s) {sorted(live_ions)} "
+            f"fail Engine derivatives; {_G1}"
+        )
+    extra: dict[str, Any] = {}
+    if charge_tolerance is not None:
+        extra["charge_tolerance"] = charge_tolerance
     block = EpcsaftBlock(
         model=model,
         state={"temperature": state.temperature, "pressure": state.pressure},
@@ -69,8 +95,10 @@ def _inlet_enthalpy(
         species=names,
         basis="molar_flow",
         counter_ion=counter_ion if counter_ion in present else None,
+        derivatives=derivatives,
         _allow_uneliminated_charge=True,
         outputs={("molar_enthalpy", None): None},
+        **extra,
     )
     stage.add_component(name, block)
     block.initialize()
@@ -328,9 +356,10 @@ def adapt_mscontactor(
 
     With energy=True the stage temperature (the aqueous outlet temperature Var) is free, starting from
     temperature, and stage.heat_duty (W) is fixed at 0 (adiabatic). Stage energy balance:
-    Σ_inlets Σ_j n_j h_row1(T_in, P_in, x_in) + heat_duty = system_enthalpy(T, P, stage feed). Each inlet
-    record covers only the species present in it: a species fixed at exact zero is a structural zero, and a
-    free species initialized at exact zero is refused (Engine G1, tannerpolley/epcsaft#516).
+    Σ_inlets Σ_j n_j h_row1(T_in, P_in, x_in) + heat_duty = system_enthalpy(T, P, stage feed). Absent or
+    zero-fixed species enter the full model's inlet record as the constant 0 (a structural zero). A free
+    species initialized at exact zero, or a partially populated electrolyte stream combining a structurally
+    zero ion with a live ion, is refused at build time (Engine G1, tannerpolley/epcsaft#516).
     """
     if other := options.keys() - {"derivatives", "warm_start", "minimum_gap", "continuation", "charge_tolerance"}:
         raise ValueError(f"Unsupported MSContactor equilibrium options: {sorted(other)}")
@@ -468,8 +497,20 @@ def adapt_mscontactor(
         )
         stage.equilibrium.initialize()
         if energy:
+            inlet_derivatives = options.get("derivatives", "exact")
+            inlet_charge_tol = options.get("charge_tolerance")
             inflow = [
-                _inlet_enthalpy(stage, f"{s}_{kind}_enthalpy", state, phases[s], model, names, counter_ion)
+                _inlet_enthalpy(
+                    stage,
+                    f"{s}_{kind}_enthalpy",
+                    state,
+                    phases[s],
+                    model,
+                    names,
+                    counter_ion,
+                    derivatives=inlet_derivatives,
+                    charge_tolerance=inlet_charge_tol,
+                )
                 for s, (inlet, _, side) in states.items()
                 for kind, state in (("inlet", inlet), ("side", side))
                 if state is not None

@@ -350,12 +350,13 @@ agree exactly (Engine G3). The model needs thermochemistry; without it the
 Engine refuses the enthalpy rows. Fix a stage temperature and free its
 `heat_duty` to compute the duty of an isothermal stage.
 
-Each inlet record covers only the species present in that stream. A species
-fixed at exactly 0, or absent from the stream, is a structural zero: it enters
-the record as the constant 0, so inlet temperature and pressure can stay live.
-A free species initialized at exactly 0 is refused, because a live composition
-coordinate at zero has no Engine derivatives (G1, tannerpolley/epcsaft#516).
-Seed it strictly positive or fix it at 0. Reactive stages (S4c-2) are not
+Each inlet uses the full model record with absent or zero-fixed species passed
+as the constant 0 (a structural zero), so inlet temperature, pressure and neutral
+flows can stay live. A free species initialized at exact 0 is refused, as is a
+partially populated electrolyte inlet that combines a structurally zero ion with a
+live ion, because a live composition derivative at zero ion support fails in the
+Engine (G1, tannerpolley/epcsaft#516). Seed present species strictly positive, or
+fix ions on partially populated electrolyte feeds. Reactive stages (S4c-2) are not
 supported yet.
 
 ## Coupled cyipopt solves

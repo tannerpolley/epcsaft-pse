@@ -97,7 +97,7 @@ class SaturationBranchError(RuntimeError):
     """The solved inlet lies on the other side of saturation from the branch chosen at initialize()."""
 
 
-class EnthalpyBasisError(RuntimeError):
+class EnthalpyBasisError(RuntimeError, AttributeError):
     """The system-enthalpy basis is missing, or a model consumes it as more than a total balance."""
 
 

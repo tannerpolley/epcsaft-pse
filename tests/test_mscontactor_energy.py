@@ -63,9 +63,9 @@ def contactor(organic_feed: tuple[float, float] = (0.01, 0.29)) -> tuple[Case, A
     return case, m
 
 
-def attach(case: Case, m: Any, temperature: float = T_ISO) -> Any:
+def attach(case: Case, m: Any, temperature: float = T_ISO, **extra: Any) -> Any:
     return adapt_mscontactor(
-        m.fs.unit, model=case.model, problem=case.problem, temperature=temperature, energy=True, **case.options
+        m.fs.unit, model=case.model, problem=case.problem, temperature=temperature, energy=True, **(case.options | extra)
     )
 
 
@@ -201,3 +201,49 @@ def test_a_record_without_thermochemistry_is_refused() -> None:
     bare = replace(case, model=engine.Mixture(case.model.parameters))
     with pytest.raises(RuntimeError, match="missing_thermochemistry"):
         attach(bare, m)
+
+
+def test_first_order_energy_contactor_solves_with_coupled_solver() -> None:
+    case, m = contactor()
+    adapter = attach(case, m, derivatives="first_order")
+    for stage in adapter.stages.values():
+        assert stage.aqueous_inlet_enthalpy.config.derivatives == "first_order"
+        assert stage.organic_inlet_enthalpy.config.derivatives == "first_order"
+    assert degrees_of_freedom(m) == 0
+    solve(m)
+    for b in stage_balances(case, m.fs.unit, adapter.stages):
+        assert abs(b["H_in"] + b["Q"] - b["H_out"]) <= 1e-8 * abs(b["H_out"])
+
+
+def test_electrolyte_inlet_refuses_structural_zero_ion_with_live_ion() -> None:
+    from engine_inputs import packet_root
+
+    from epcsaft_pse.mscontactor import _inlet_enthalpy
+
+    names = ("water", "sodium-cation", "potassium-cation", "chloride-anion")
+    params = engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", names)])
+    form = engine.IdealPolynomial([30, 0], 300, 1000, 50)
+    interval = engine.IdealInterval(150, 350, True, True, engine.IdealCorrelation(form, 1e5))
+    model = engine.Mixture(params, thermochemistry=engine.ThermochemistryRecord(1e5, [[interval] for _ in names]))
+    m = p.ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    m.fs.props = StreamParameters(phase="Aq", components=names)
+    m.fs.state = m.fs.props.build_state_block([0], defined_state=False)
+    st = m.fs.state[0]
+    st.temperature.fix(298.15)
+    st.pressure.fix(1e5)
+    st.flow["water"].fix(55.5)
+    st.flow["sodium-cation"].set_value(1.0)  # live ion
+    st.flow["potassium-cation"].fix(0.0)  # structural zero ion
+    st.flow["chloride-anion"].set_value(1.0)
+    m.fs.stage = p.Block()
+    with pytest.raises(ValueError, match=r"structurally zero ion.*G1, tannerpolley/epcsaft#516"):
+        _inlet_enthalpy(
+            m.fs.stage,
+            "aq_inlet_enthalpy",
+            st,
+            "Aq",
+            model,
+            dict(zip(names, names, strict=True)),
+            "chloride-anion",
+        )
