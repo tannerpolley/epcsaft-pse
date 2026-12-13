@@ -15,6 +15,7 @@ from epcsaft.examples.li_bicarbonate.model import CL, GAS, LI, NA, B, C, K, W
 from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from pyomo.opt import SolverResults  # type: ignore[import-untyped]
 from test_conserved_properties import vlse
 from test_mscontactor_flows import (
     FluidStreamParameters,
@@ -271,6 +272,30 @@ def test_refusals_preserve_both_native_messages_and_unit(monkeypatch: pytest.Mon
         adapt_mscontactor(unit, **cfg)
     assert _snapshot(unit) == before
 
+
+
+def test_refused_attachment_keeps_loaded_flowsheet_solution() -> None:
+    m, cfg = _case(7)
+    m.upstream = p.Var()
+    outlet = m.fs.unit.liquid[0, 1]
+    initial = SolverResults()
+    solution = initial.solution.add()
+    solution._cuid = False
+    for var, val in ((outlet.temperature, T), (outlet.pressure, P), (m.upstream, 1.5)):
+        solution.variable[var.name] = {"Value": val}
+    m.solutions.load_from(initial)
+
+    def current_values() -> dict[str, float]:
+        saved = SolverResults()
+        m.solutions.store_to(saved, skip_stale_vars=True)
+        return {k: v["Value"] for k, v in saved.solution[0].variable.items()}
+
+    before = current_values()
+    with pytest.raises(ValueError, match="phase V vanished"):
+        adapt_mscontactor(m.fs.unit, **cfg)
+    assert current_values() == before
+    outlet.temperature.set_value(T + 1)
+    assert current_values() == {outlet.temperature.name: T + 1}
 
 
 def test_later_selection_failure_rolls_back_earlier_stage(monkeypatch: pytest.MonkeyPatch) -> None:

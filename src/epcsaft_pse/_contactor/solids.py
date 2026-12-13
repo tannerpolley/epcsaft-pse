@@ -52,6 +52,9 @@ def preserve_initialization(unit: Any, solids: Sequence[eq.Solid]) -> Iterator[N
         return
     saved = [(v, v.value, v.stale, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(Var)]
     unscaled = [b for b in unit.block_data_objects() if b.component("scaling_factor") is None]
+    # A write to a current variable invalidates a loaded solution across the flowsheet.
+    for var, *_ in saved:
+        var.stale = True
     try:
         yield
     except Exception:
@@ -65,6 +68,10 @@ def preserve_initialization(unit: Any, solids: Sequence[eq.Solid]) -> Iterator[N
             if b.component("scaling_factor") is not None and not b.scaling_factor:
                 b.del_component("scaling_factor")
         raise
+    else:
+        for var, _, stale, _ in saved:
+            if not stale:
+                var.stale = False
 
 
 def _index(block: Any, liquid: Mapping[str, float]) -> float:
