@@ -495,13 +495,15 @@ The callback returns exactly two algebraic equalities per stage and time.
 It can use `temperature`, `pressure`, `phase_amount[stream]` (mol),
 `phase_volume[stream]` (m³) and `outlet_rate[stream]` (mol/s). It owns
 the outlet policy and its operating range. The adapter checks the algebraic
-Jacobian at the initial point with caller inputs held constant, plus the
-steady Jacobian for a steady start. Prescribing level instead of determining
+Jacobian at the initial point and the steady Jacobian for a steady start.
+Both checks hold caller inputs constant, including free variables the
+callback adds to the stage. Prescribing level instead of determining
 both rates can increase the differential index and is refused. Two constant
 rates can pass the state check and fail the steady check. The coupled solver
 calls `check_dynamic_contactor(m)` before solving. Call it directly before
-using another solver. A changed grid, missing backward differences, inactive
-closures or balances, or altered initial conditions require correction.
+using another solver. A changed grid, missing backward differences,
+missing or inactive closures or balances, or altered initial conditions
+require correction.
 A boundary or side-feed species fixed at zero when attached is omitted
 from the inlet enthalpy record. Rebuild the contactor before unfixing
 that flow or specifying a nonzero value at that time point.

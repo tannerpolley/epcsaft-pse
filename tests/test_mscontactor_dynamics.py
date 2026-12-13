@@ -14,6 +14,7 @@ from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis  # type:
 from idaes.core.util import scaling as isc  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom, unused_variables_set  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from pyomo.opt import SolverResults  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 from test_conserved_properties import vlse
 from test_mscontactor_flows import C1C2, FluidStreamParameters, FluidStreamStateData
@@ -376,6 +377,56 @@ def test_closure_rank_and_rollback(vessel: Vessel) -> None:
     assert degrees_of_freedom(m) == 0
 
 
+@pytest.mark.parametrize("initial", ["state", "steady"])
+def test_stage_inputs_do_not_determine_initial_rank(vessel: Vessel, initial: str) -> None:
+    m, args = _unit(vessel)
+    a, b = vessel.feeds
+
+    def level(g: Any, t: float, e: int) -> Any:
+        g.level = p.Var(initialize=vessel.rates[a] * 50, units=u.mol)
+        return g.phase_amount[a] == g.level, vessel.valves(g, t, e)[1]
+
+    def valves(g: Any, t: float, e: int) -> Any:
+        g.multiplier = p.Var(initialize=1)
+        rates = {**vessel.rates, b: g.multiplier * vessel.rates[b]}
+        return replace(vessel, rates=rates).valves(g, t, e)
+
+    _refuse(m, dict(args, initial=initial, outlet_closure=level), "level: algebraic rank 22/23")
+    adapt_mscontactor(m.fs.unit, **dict(args, initial=initial, outlet_closure=valves))
+    _discretize(m)
+    check_dynamic_contactor(m)
+    assert degrees_of_freedom(m) == 3
+    assert all(not g.multiplier.fixed for g in m.fs.unit.equilibrium_dynamics.stage.values())
+
+
+def test_refused_level_keeps_loaded_solution(vessel: Vessel) -> None:
+    m, args = _unit(vessel)
+    a = next(iter(vessel.feeds))
+    outlet = getattr(m.fs.unit, a)[0, 1]
+    m.upstream = p.Var()
+    initial = SolverResults()
+    solution = initial.solution.add()
+    solution._cuid = False
+    for var, val in ((outlet.temperature, args["temperature"]), (outlet.pressure, args["pressure"]), (m.upstream, 1.5)):
+        solution.variable[var.name] = {"Value": val}
+    m.solutions.load_from(initial)
+
+    def current_values() -> dict[str, float]:
+        saved = SolverResults()
+        m.solutions.store_to(saved, skip_stale_vars=True)
+        return {k: v["Value"] for k, v in saved.solution[0].variable.items()}
+
+    def level(g: Any, t: float, e: int) -> Any:
+        return g.phase_amount[a] == vessel.rates[a] * 50 * u.mol, vessel.valves(g, t, e)[1]
+
+    before = current_values()
+    assert len(before) == 3
+    _refuse(m, dict(args, outlet_closure=level), "level: algebraic rank 22/23")
+    assert current_values() == before
+    outlet.temperature.set_value(args["temperature"] + 1)
+    assert current_values() == {outlet.temperature.name: args["temperature"] + 1}
+
+
 def test_admission(vessel: Vessel, monkeypatch: pytest.MonkeyPatch) -> None:
     v = vessel
     m, args = _unit(v)
@@ -431,6 +482,24 @@ def test_grid_and_start_guard(vessel: Vessel) -> None:
         fixed.unfix()
         with pytest.raises(ValueError, match="initial"):
             solver.solve(m)
+
+
+@pytest.mark.parametrize("name", ["material_balance", "closure", "energy_balance"])
+def test_deleted_stage_equation_refused_before_solve(vessel: Vessel, name: str) -> None:
+    m, args = _unit(vessel)
+    adapt_mscontactor(m.fs.unit, **args)
+    _discretize(m)
+    g = m.fs.unit.equilibrium_dynamics.stage[5, 1]
+    if name == "energy_balance":
+        g.del_component(name)
+    else:
+        g.component(name)[1] = p.Constraint.Skip
+    with pytest.raises(ValueError, match="closure|balance"):
+        get_coupled_cyipopt_solver(m).solve(m)
+    if name == "energy_balance":
+        assert g.component(name) is None
+    else:
+        assert 1 not in g.component(name)
 
 
 @pytest.mark.parametrize("side", [False, True])

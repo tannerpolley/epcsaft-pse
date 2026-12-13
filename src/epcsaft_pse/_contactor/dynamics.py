@@ -12,6 +12,7 @@ from epcsaft import equilibrium as eq
 from idaes.core.util import scaling as isc  # type: ignore[import-untyped]
 from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
 from pyomo.common.collections import ComponentSet  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
 from pyomo.dae import ContinuousSet, DerivativeVar  # type: ignore[import-untyped]
 from pyomo.util.subsystems import create_subsystem_block  # type: ignore[import-untyped]
 
@@ -29,13 +30,29 @@ from .stages import ContactorEquilibrium, _bind_stage_state, _stage_specificatio
 u = p.units
 
 
-def _initial_rank(b: Any, outlets: list[Any], initial: str, closure: Any) -> None:
+def _close_and_check_rank(b: Any, outlets: list[Any], initial: str, closure: Any) -> None:
     """Test all initial stages together, with caller inputs held constant by column selection."""
     t = b._contactor_grid[0]
     blocks = list(b.stage[t, :]) + outlets
     rows = [c for block in blocks for c in block.component_data_objects(p.Constraint, active=True)]
     owned = ComponentSet(v for block in blocks for v in block.component_data_objects(p.Var))
+    # Only stage and outlet unknowns in the physical equations belong to the adapter.
+    # A caller can put a free input on any block, including the stage itself.
+    owned &= ComponentSet(v for row in rows for v in identify_variables(row.expr))
     owned.update(b.outlet_rate[t, ...])
+    b._required_rows = ComponentSet(b.component_data_objects(p.Constraint))
+    for (time, e), g in b.stage.items():
+        equations = tuple(closure(g, time, e))
+        if len(equations) != 2:
+            raise ValueError("outlet_closure must return exactly two equations")
+        g.closure = p.ConstraintList()
+        for equation in equations:
+            if not g.closure.add(equation).equality:
+                raise ValueError("outlet_closure must return two equalities")
+        b._required_rows.update(g.closure.values())
+        if time == t:
+            rows.extend(g.closure.values())
+
     states = [*b.material_holdup[t, ...], *b.energy_holdup[t, :]]
     rates = [*b.material_accumulation[t, ...], *b.energy_accumulation[t, :]]
     jac, nlp = isc.get_jacobian(create_subsystem_block(rows))
@@ -74,13 +91,9 @@ def check_dynamic_contactor(model: Any) -> None:
                 or any(key not in disc or not disc[key].active for key in dv if key[0] != time.first())
             ):
                 raise ValueError(f"Incomplete BACKWARD balances for {dv.name}")
-        if (
-            not b.active
-            or not b.stage.active
-            or any(not g.active for g in b.stage.values())
-            or any(not row.active for row in b.component_data_objects(p.Constraint))
-        ):
-            raise ValueError("Inactive dynamic contactor closure or balance")
+        active = ComponentSet(b.component_data_objects(p.Constraint, active=True))
+        if not b.active or not b._required_rows <= active:
+            raise ValueError("Missing or inactive dynamic contactor closure or balance")
         for label, term in b._zero_inlets:
             if not p.is_fixed(term) or p.value(term) != 0:
                 raise ValueError(f"{label} must remain fixed at zero for inlet enthalpy, rebuild the contactor")
@@ -217,7 +230,7 @@ def attach_dynamics(
     }
     b = p.Block(concrete=True)
     b._contactor_grid = tuple(time)
-    b.material_holdup = p.Var(time, elements, list(names), units=u.mol, initialize=lambda _, t, e, j: anchors[e][0][j])
+    b.material_holdup = p.Var(time, elements, list(names), units=u.mol)
     b.energy_holdup = p.Var(time, elements, units=u.MJ)
     b.material_accumulation = DerivativeVar(b.material_holdup, wrt=time, units=u.mol / tu, initialize=0)
     b.energy_accumulation = DerivativeVar(b.energy_holdup, wrt=time, units=u.MJ / tu, initialize=0)
@@ -286,6 +299,10 @@ def attach_dynamics(
             g.outlet_rate = {s: b.outlet_rate[t, e, s] for s in streams}
             g.phase_comp_amount = p.Var([(s, j) for s in streams for j in components[s]], units=u.mol)
             g.system_enthalpy = p.Var(units=u.MJ)
+            # Dense indexed initializer rules write twice and invalidate a loaded Pyomo solution.
+            for j in names:
+                b.material_holdup[t, e, j].set_value(m[j])
+                isc.set_scaling_factor(b.material_holdup[t, e, j], 1 / m[j])
             state = {"temperature": T, "pressure": P}
             g.equilibrium = EpcsaftBlock(
                 mode="equilibrium",
@@ -333,15 +350,6 @@ def attach_dynamics(
                 throughput / sum(m.values()),
             )
             outgoing.update({out[s]: g.enthalpy_flow[s] for s in streams})
-            equations = tuple(outlet_closure(g, t, e))
-            if len(equations) != 2:
-                raise ValueError("outlet_closure must return exactly two equations")
-            g.closure = p.ConstraintList()
-            for equation in equations:
-                if not g.closure.add(equation).equality:
-                    raise ValueError("outlet_closure must return two equalities")
-            for j in names:
-                isc.set_scaling_factor(b.material_holdup[t, e, j], 1 / m[j])
 
     # Both directions now have their upstream R*h expressions, including at side-feed stages.
     for (t, e), g in b.stage.items():
@@ -384,7 +392,7 @@ def attach_dynamics(
         isc.set_scaling_factor(g.energy_balance, 1e6 / watts)
         isc.set_scaling_factor(b.energy_accumulation[t, e], 1e6 / (watts * seconds))
 
-    _initial_rank(b, initial_outlets, initial, outlet_closure)
+    _close_and_check_rank(b, initial_outlets, initial, outlet_closure)
     unit.equilibrium_dynamics = b
     for s in streams:
         getattr(unit, s + "_material_balance").deactivate()
