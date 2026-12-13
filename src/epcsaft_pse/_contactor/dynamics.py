@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
+from itertools import combinations
 from math import isfinite
 from typing import Any
 
@@ -16,11 +17,13 @@ from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-un
 from pyomo.dae import ContinuousSet, DerivativeVar  # type: ignore[import-untyped]
 from pyomo.util.subsystems import create_subsystem_block  # type: ignore[import-untyped]
 
-from ..block import EpcsaftBlock
+from ..block import EpcsaftBlock, EpcsaftBlockData, _stoichiometry
 from ..composition import magnitude
 from .energy import (
     _inlet_enthalpy,
     _neutral_vapor_model,
+    _reactive_liquid_inlet_enthalpy,
+    _transform_output_row,
     free_stage_temperature,
     precheck_energy_inlets,
 )
@@ -110,18 +113,40 @@ def _anchor(
     volume: Any,
     temperature: Any,
     pressure: Any,
+    counter_ion: str | None,
+    charge_tolerance: float,
 ) -> tuple[dict[str, float], float, float, float]:
     if not isinstance(amounts, Mapping) or amounts.keys() != names.keys():
         raise ValueError("initial_holdup must give mol for every flowsheet species")
     m = {j: p.value(magnitude(amounts[j], u.mol)) for j in names}
     vol = p.value(magnitude(volume, u.m**3))
-    if not all(isfinite(x) and x > 0 for x in (vol, *m.values())):
-        raise ValueError("volume and initial_holdup must be positive and finite")
+    if not isfinite(vol) or vol <= 0:
+        raise ValueError("volume must be positive and finite")
+    if not all(isfinite(x) and x >= 0 for x in m.values()):
+        raise ValueError("initial_holdup species must be nonnegative and finite")
     temp = p.value(magnitude(temperature, u.K))
+    guess = p.value(magnitude(pressure, u.Pa))
+    if problem.reactions:
+        # Use the same charge convention as the liquid density and fixed inlet.
+        probe = p.Block(concrete=True)
+        probe.state = EpcsaftBlock(
+            model=model,
+            state={"temperature": temp, "pressure": guess},
+            species=names,
+            composition=m,
+            basis="mol",
+            counter_ion=counter_ion,
+            charge_tolerance=charge_tolerance,
+            outputs={},
+        )
+        probe.state._check_charge()
+        return m, vol, temp, guess
+    if not all(m.values()):
+        raise ValueError("Nonreactive initial_holdup must be positive")
     tv = replace(
         problem,
         T=temp,
-        P=eq.Free(p.value(magnitude(pressure, u.Pa))),
+        P=eq.Free(guess),
         volume_m3=vol,
         feed=eq.Amounts({names[j]: x for j, x in m.items()}),
     )
@@ -129,6 +154,75 @@ def _anchor(
     if not result.success or result.phase_count != 2 or result.pressure is None:
         raise ValueError(f"Initial TV equilibrium requires two phases: {result.message}")
     return m, vol, temp, result.pressure
+
+
+def _inventories(
+    model: Mixture,
+    problem: eq.Problem,
+    keys: list[str],
+    counter_ion: str | None,
+    holdups: list[dict[str, float]],
+) -> tuple[dict[Any, dict[str, float]], list[list[float]]]:
+    """Return sparse rows A and neutral columns B in Engine order, with Aν=0 and AB=I."""
+    n = len(keys)
+    if not problem.reactions:
+        return {j: {j: 1.0} for j in keys}, np.eye(n).tolist()
+    z = model.parameters.charge_numbers
+    nu = np.array([[r.stoichiometry.get(j, 0) for r in problem.reactions] for j in model.component_ids], float)
+    r = nu.shape[1]
+    if np.linalg.matrix_rank(nu) != r:
+        raise ValueError("Dependent reactions cannot define dynamic inventories")
+    if np.any(z @ nu):
+        raise ValueError("Dynamic reactions must conserve charge")
+    eye = np.eye(n)
+    candidates = [eye[i] for i, charge in enumerate(z) if not charge]
+    for i, positive in enumerate(z):
+        for j, negative in enumerate(z):
+            if positive > 0 > negative:
+                a, b = _stoichiometry(positive, negative)
+                candidates.append(a * eye[i] + b * eye[j])
+    # Eliminating the counter-ion row sets its weight in every balance to zero.
+    keep = [i for i, j in enumerate(keys) if j != counter_ion]
+    count = len(keep) - r
+    if count <= 0:
+        raise ValueError("Reactions leave no independent material inventory")
+    for columns in combinations(candidates, count):
+        basis = np.column_stack((nu, *columns))[keep]
+        if np.linalg.matrix_rank(basis) != len(keep):
+            continue
+        projection = np.linalg.solve(basis, np.eye(len(keep)))[r:]
+        rows = {
+            k: {keys[i]: float(a) for i, a in zip(keep, row, strict=True) if a} for k, row in enumerate(projection)
+        }
+        if all(sum(a * m[j] for j, a in row.items()) > 0 for m in holdups for row in rows.values()):
+            return rows, np.column_stack(columns).tolist()
+    raise ValueError("No common neutral basis with strictly positive initial inventories")
+
+
+def _initialize_reactive(g: Any, temperature: Any, inventories: list[Any]) -> None:
+    """Solve the t=0 split, density, volume and energy definitions at fixed T and M."""
+    from ..solver import get_coupled_cyipopt_solver
+
+    known = [temperature, *inventories]
+    for v in known:
+        v.fix()
+    try:
+        rows = list(g.component_data_objects(p.Constraint, active=True))
+        sub = create_subsystem_block(rows)
+        sub.scaling_factor = p.Suffix(direction=p.Suffix.EXPORT)
+        for item in [*rows, *sub.input_vars.values()]:
+            if (scale := isc.get_scaling_factor(item)) is not None:
+                sub.scaling_factor[item] = scale
+        # A second write to a current variable invalidates a caller's loaded solution.
+        for v in sub.input_vars.values():
+            v.stale = True
+        solver = get_coupled_cyipopt_solver(sub, limited_memory=g.equilibrium.derivatives == "first_order")
+        result = solver.solve(sub)
+        if not p.check_optimal_termination(result):
+            raise RuntimeError(f"Initial reactive fixed-volume equilibrium: {result.solver.message}")
+    finally:
+        for v in known:
+            v.unfix()
 
 
 def _close_phase_outlets(
@@ -141,6 +235,7 @@ def _close_phase_outlets(
     molar_masses: Mapping[str, float] | None,
     vol: float,
     turnover: float,
+    start: list[Any] | None,
 ) -> None:
     """Close V and U with phase holdups, then project each well-mixed phase onto its port."""
     first, second = streams
@@ -150,6 +245,17 @@ def _close_phase_outlets(
     energy = g.system_enthalpy - u.convert(g.pressure * vol * u.m**3, u.MJ)
     energy_holdup.set_value(p.value(energy))
     g.energy_definition = p.Constraint(expr=energy_holdup == energy)
+    thermal = p.value(sum(g.phase_amount.values())) * GAS_CONSTANT_J_PER_MOL_K * p.value(u.convert(g.temperature, u.K))
+    scale = 1 / (abs(p.value(energy)) or thermal / 1e6)
+    isc.set_scaling_factor(g.system_enthalpy, scale)
+    isc.set_scaling_factor(g.equilibrium.output_constraints["system_enthalpy", None], scale)
+    isc.set_scaling_factor(g.energy_definition, scale)
+    isc.set_scaling_factor(energy_holdup, scale)
+    isc.set_scaling_factor(g.volume_balance, 1 / vol)
+    isc.set_scaling_factor(g.equal_temperature, 1 / out[second].temperature.value)
+    isc.set_scaling_factor(g.equal_pressure, 1 / out[second].pressure.value)
+    if start is not None:
+        _initialize_reactive(g, out[first].temperature, start)
     h1 = (u.convert(g.system_enthalpy, u.J) - g.phase_amount[second] * g.second_enthalpy) / g.phase_amount[first]
     g.enthalpy_flow = p.Expression(
         streams,
@@ -174,15 +280,6 @@ def _close_phase_outlets(
                 port.set_value(p.value(expr))
                 isc.set_scaling_factor(port, 1 / port.value, overwrite=False)
             isc.set_scaling_factor(g.port.add(port == expr), 1 / p.value(expr))
-    thermal = p.value(sum(g.phase_amount.values())) * GAS_CONSTANT_J_PER_MOL_K * p.value(u.convert(g.temperature, u.K))
-    scale = 1 / (abs(p.value(energy)) or thermal / 1e6)
-    isc.set_scaling_factor(g.system_enthalpy, scale)
-    isc.set_scaling_factor(g.equilibrium.output_constraints["system_enthalpy", None], scale)
-    isc.set_scaling_factor(g.energy_definition, scale)
-    isc.set_scaling_factor(energy_holdup, scale)
-    isc.set_scaling_factor(g.volume_balance, 1 / vol)
-    isc.set_scaling_factor(g.equal_temperature, 1 / out[second].temperature.value)
-    isc.set_scaling_factor(g.equal_pressure, 1 / out[second].pressure.value)
 
 
 def attach_dynamics(
@@ -202,6 +299,7 @@ def attach_dynamics(
     initial_holdup: Any,
     outlet_closure: Any,
     initial: str,
+    counter_ion: str | None,
     options: Mapping[str, Any],
 ) -> ContactorEquilibrium:
     """Build off-unit until both the initial TV flashes and closure rank checks pass."""
@@ -216,6 +314,7 @@ def attach_dynamics(
     by_element = isinstance(initial_holdup, Mapping) and initial_holdup.keys() == set(elements)
     if isinstance(volume, Mapping) and volume.keys() != set(elements):
         raise ValueError("Supply volume for each element")
+    charge_tolerance = options.get("charge_tolerance", EpcsaftBlockData.CONFIG["charge_tolerance"])
     anchors = {
         e: _anchor(
             model,
@@ -225,12 +324,20 @@ def attach_dynamics(
             volume[e] if isinstance(volume, Mapping) else volume,
             _stage_specification(temperature, t0, e, u.K),
             _stage_specification(pressure, t0, e, u.Pa),
+            counter_ion,
+            charge_tolerance,
         )
         for e in elements
     }
+    inverse = {native: j for j, native in names.items()}
+    keys = [inverse[j] for j in model.component_ids]
+    balances, matrix = _inventories(model, problem, keys, counter_ion, [a[0] for a in anchors.values()])
     b = p.Block(concrete=True)
     b._contactor_grid = tuple(time)
-    b.material_holdup = p.Var(time, elements, list(names), units=u.mol)
+    b.inventory_columns = {
+        k: {j: matrix[i][col] for i, j in enumerate(keys) if matrix[i][col]} for col, k in enumerate(balances)
+    }
+    b.material_holdup = p.Var(time, elements, list(balances), units=u.mol)
     b.energy_holdup = p.Var(time, elements, units=u.MJ)
     b.material_accumulation = DerivativeVar(b.material_holdup, wrt=time, units=u.mol / tu, initialize=0)
     b.energy_accumulation = DerivativeVar(b.energy_holdup, wrt=time, units=u.MJ / tu, initialize=0)
@@ -258,6 +365,8 @@ def attach_dynamics(
         }
         for key, stage in states.items()
     }
+    if problem.reactions and any(stage[first][2] is not None for stage in boundary.values()):
+        raise ValueError("Reactive liquid side feeds are not supported in dynamics")
     precheck_energy_inlets(list(boundary), boundary, phases=phases, names=names, molar_masses=molar_masses)
     outgoing = {}
     initial_outlets: list[Any] = []
@@ -300,9 +409,12 @@ def attach_dynamics(
             g.phase_comp_amount = p.Var([(s, j) for s in streams for j in components[s]], units=u.mol)
             g.system_enthalpy = p.Var(units=u.MJ)
             # Dense indexed initializer rules write twice and invalidate a loaded Pyomo solution.
-            for j in names:
-                b.material_holdup[t, e, j].set_value(m[j])
-                isc.set_scaling_factor(b.material_holdup[t, e, j], 1 / m[j])
+            controls = []
+            for k, weights in balances.items():
+                inventory = b.material_holdup[t, e, k]
+                inventory.set_value(sum(a * m[j] for j, a in weights.items()))
+                isc.set_scaling_factor(inventory, 1 / inventory.value)
+                controls.append(inventory)
             state = {"temperature": T, "pressure": P}
             g.equilibrium = EpcsaftBlock(
                 mode="equilibrium",
@@ -310,14 +422,21 @@ def attach_dynamics(
                 problem=problem,
                 species=names,
                 state=state,
-                composition={j: b.material_holdup[t, e, j] for j in names},
-                basis="mol",
+                feed_controls=controls,
+                feed_matrix=matrix,
+                _allow_uneliminated_charge=True,
                 identity_component=identity_component,
                 outputs={("phase_comp_amount", (native_phase[s], j)): n for (s, j), n in g.phase_comp_amount.items()}
                 | {("system_enthalpy", None): g.system_enthalpy},
                 **options,
             )
             g.equilibrium.initialize()
+            if problem.reactions:
+                # Ipopt also tests unscaled residuals. Large phase amounts can exceed
+                # the absolute constraint limit at a relative split error below 1e-11.
+                for key, var in g.equilibrium.outputs.items():
+                    if key[0] == "phase_comp_amount":
+                        _transform_output_row(g.equilibrium, key, isc.get_scaling_factor(var))
             g.density = p.Var(streams, units=u.mol / u.m**3)
             g.second_enthalpy = p.Var(units=u.J / u.mol)
             for s in streams:
@@ -334,6 +453,8 @@ def attach_dynamics(
                     },
                     basis="mol",
                     outputs=outputs,
+                    counter_ion=counter_ion if s == first else None,
+                    charge_tolerance=charge_tolerance,
                     derivatives=derivatives,
                 )
                 g.add_component("properties_" + s, prop)
@@ -348,7 +469,10 @@ def attach_dynamics(
                 molar_masses,
                 vol,
                 throughput / sum(m.values()),
+                controls if problem.reactions and t == t0 else None,
             )
+            if problem.reactions and t == t0:
+                anchors[e] = m, vol, temp, p.value(magnitude(P, u.Pa))
             outgoing.update({out[s]: g.enthalpy_flow[s] for s in streams})
 
     # Both directions now have their upstream R*h expressions, including at side-feed stages.
@@ -361,6 +485,22 @@ def attach_dynamics(
                     continue
                 if st in outgoing:
                     incoming.append(outgoing[st])
+                elif problem.reactions and s == first:
+                    incoming.append(
+                        _reactive_liquid_inlet_enthalpy(
+                            g,
+                            label + "_" + s,
+                            st,
+                            phases[s],
+                            model,
+                            problem,
+                            declared[native_phase[s]],
+                            names,
+                            counter_ion,
+                            molar_masses=molar_masses,
+                            charge_tolerance=charge_tolerance,
+                        )
+                    )
                 else:
                     incoming.append(
                         _inlet_enthalpy(
@@ -377,11 +517,16 @@ def attach_dynamics(
                         )
                     )
         g.material_balance = p.ConstraintList()
-        for j in names:
-            total = sum(to_molar_flow(ports[s, j], j, molar_masses) for s in streams if (s, j) in ports)
-            row = g.material_balance.add(u.convert(b.material_accumulation[t, e, j], MOLAR_FLOW) == feed[j] - total)
-            isc.set_scaling_factor(row, 1 / p.value(total))
-            isc.set_scaling_factor(b.material_accumulation[t, e, j], 1 / (p.value(total) * seconds))
+        outlet = {
+            j: sum(to_molar_flow(ports[s, j], j, molar_masses) for s in streams if (s, j) in ports) for j in names
+        }
+        for k, weights in balances.items():
+            net = sum(a * (feed[j] - outlet[j]) for j, a in weights.items())
+            accumulation = b.material_accumulation[t, e, k]
+            row = g.material_balance.add(u.convert(accumulation, MOLAR_FLOW) == net)
+            scale = 1 / sum(abs(a) * p.value(outlet[j]) for j, a in weights.items())
+            isc.set_scaling_factor(row, scale)
+            isc.set_scaling_factor(accumulation, scale / seconds)
         net = sum(incoming) + b.heat_duty[t, e] - sum(g.enthalpy_flow.values())
         g.energy_balance = p.Constraint(
             expr=u.convert(b.energy_accumulation[t, e], u.MJ / u.s) == u.convert(net, u.MJ / u.s)

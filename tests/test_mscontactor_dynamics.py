@@ -260,13 +260,7 @@ def test_countercurrent_side_feed(vessel: Vessel) -> None:
     _balances(vessel, m, b)
 
 
-def test_path_and_uv(vessel: Vessel) -> None:
-    v = vessel
-    paths = []
-    for n in (16, 32, 64):
-        m, b = _run(v, times=np.linspace(0, 40, n + 1).tolist())
-        paths.append(np.array([_point(b, t) for t in range(0, 41, 5)]))
-        _balances(v, m, b)
+def _check_refinement(paths: list[np.ndarray]) -> None:
     coarse, medium, fine = paths
     extrapolated = 2 * fine - medium
     error = np.max(abs(fine - extrapolated), axis=0) / abs(extrapolated[-1] - extrapolated[0])
@@ -274,6 +268,16 @@ def test_path_and_uv(vessel: Vessel) -> None:
     print("64 steps", fine[-1], "path errors", error, "ratios", ratio)
     assert np.all((1.7 <= ratio) & (ratio <= 2.3))
     assert np.all(error <= 0.01)
+
+
+def test_path_and_uv(vessel: Vessel) -> None:
+    v = vessel
+    paths = []
+    for n in (16, 32, 64):
+        m, b = _run(v, times=np.linspace(0, 40, n + 1).tolist())
+        paths.append(np.array([_point(b, t) for t in range(0, 41, 5)]))
+        _balances(v, m, b)
+    _check_refinement(paths)
     pr: Any = v.case.problem
     errors = []
     for t in m.fs.time:
@@ -289,9 +293,7 @@ def test_path_and_uv(vessel: Vessel) -> None:
     assert abs(wrong.temperature - T) > 1e-6 or abs(wrong.pressure / P - 1) > 1e-8
 
 
-def test_long_time_and_ph(vessel: Vessel) -> None:
-    v = vessel
-    m, steady = _run(v, initial="steady")
+def _check_steady(m: Any, steady: Any) -> np.ndarray:
     jac, _ = isc.get_jacobian(m)
     assert jac.shape[0] == jac.shape[1] == np.linalg.matrix_rank(jac.toarray())
     ss = _point(steady, 0)
@@ -305,6 +307,13 @@ def test_long_time_and_ph(vessel: Vessel) -> None:
             np.testing.assert_allclose(
                 [x.value for x in actual], [x.value for x in expected], rtol=1e-8, equal_nan=False
             )
+    return ss
+
+
+def test_long_time_and_ph(vessel: Vessel) -> None:
+    v = vessel
+    m, steady = _run(v, initial="steady")
+    ss = _check_steady(m, steady)
     pr: Any = v.case.problem
     ph = _flash(
         v.case,

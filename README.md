@@ -446,7 +446,7 @@ MEA, outside the 30 wt% qualification). Reactive two-liquid stage energy
 
 ### Fixed-volume dynamics (`volume` and `energy=True`)
 
-For neutral, nonreactive liquid–liquid or liquid–vapor stages, build a
+For neutral nonreactive LL or VL stages and reactive VL stages, build a
 `FlowsheetBlock(dynamic=True, time_set=grid, time_units=...)` with **every**
 time point. Build the `MSContactor` on it with `dynamic=False, has_holdup=False`
 and both pressure and energy balances disabled on both streams. This leaves
@@ -484,12 +484,44 @@ result = get_coupled_cyipopt_solver(m).solve(m)
 ```
 
 Supply a positive `volume` (m³) and an `initial_holdup` mapping from flowsheet
-species to positive amounts (mol), each common to all stages or indexed by
-element. The native fixed-temperature, fixed-volume flash uses `pressure`
-as a guess. With `initial="state"`, the adapter fixes the initial species
-amounts and energy. With `initial="steady"`, it fixes their derivatives to
-zero and uses the supplied amounts and temperature as guesses. Pressure
-remains free in both cases.
+species to mol, each common to all stages or indexed by element. With
+`initial="state"`, the adapter fixes the initial conserved inventories
+and energy. With `initial="steady"`, it fixes their derivatives to zero
+and uses the supplied amounts and temperature as guesses. Pressure remains
+free in both cases. Neutral nonreactive stages require positive species
+amounts and use the native fixed-temperature, fixed-volume flash.
+
+For **reactive VL**, include every species in `initial_holdup`, with
+nonnegative amounts. For electrolytes supply a charged flowsheet species as
+`counter_ion`. The initial amounts and fixed liquid feed must meet
+`charge_tolerance` with nonnegative eliminated weight. At each time, fix
+the external liquid feed temperature, pressure and species flows before
+attachment. The same `check_reactive_inlets` guard as for steady stages
+applies. Rebuild after changing that feed. Reactive liquid side feeds are
+unsupported. Mass ports require reaction-consistent species molar masses.
+
+The reactive differential states are independent conserved amounts M and
+energy. With charged species the number of material states equals the
+species count minus one for charge and one per independent reaction.
+The adapter selects one neutral feed basis B for all stages. It
+tries neutral species first, then charge-balanced cation–anion pairs in
+Engine order. It keeps the first basis that completes the independent
+reactions and gives strictly positive M = A n at every initial holdup.
+The projection satisfies Aν = 0 and A B = I, with zero counter-ion weight.
+The equilibrium record receives B M. The balances apply A to the net species
+flows. The adapter rejects dependent reactions and `reaction_keys` and
+introduces no reaction extents. For reactive stages, `d.inventory_columns[k]`
+gives the species coefficients of the neutral column for the zero-based
+index k of `d.material_holdup[t, e, k]`. Nonreactive stages retain their
+species indices. A fixed CO₂-free liquid feed is admissible on the MEA
+stage. A CO₂-free initial inventory has no strictly positive basis.
+
+For reactions, supply a `pressure` guess where both phases exist at the
+initial temperature and inventory. The coupled solver determines P(0),
+the split and U(0) from each element's equations at the initial time, holding
+T(0), M(0) and volume fixed. It propagates a phase-boundary refusal without
+searching for a different pressure. The liquid density calculation eliminates
+the counter-ion at the true equilibrium composition.
 
 The callback returns exactly two algebraic equalities per stage and time.
 It can use `temperature`, `pressure`, `phase_amount[stream]` (mol),
@@ -511,8 +543,13 @@ that flow or specifying a nonzero value at that time point.
 Each stage uses the Engine split of its inventory at its own T and P.
 The phase volumes sum to V. The stored energy is **U = H − P V**, with
 `system_enthalpy` and `energy_holdup` in MJ. The pressure term changes even
-at constant volume. Outlet species rates equal phase mole fractions times
-the outlet molar rate, converted to mass on mass ports. The second phase's
+at constant volume. For a rigid vessel use the mechanical `SystemVolume`.
+Engine 0.2.2's reactive `SystemInternalEnergy` uses the volume from the
+pressure-dependent Gibbs reference. On the [MEA test trajectory](https://github.com/tannerpolley/epcsaft/issues/476#issuecomment-7669924906)
+the two energies differ by about 24–27 J in 1.2 × 10⁸ J.
+
+Outlet species rates equal phase mole fractions times the outlet molar rate,
+converted to mass on mass ports. The second phase's
 molar enthalpy comes from its property record and the first follows from
 `(H − N₂ h₂) / N₁`. Each outlet carries its own rate times molar enthalpy,
 reused by the receiving stage. Boundary and side feeds use their own inlet
@@ -521,7 +558,9 @@ is no shaft or hydraulic work. The original stream material balances are
 inactive and transfer variables are fixed to zero.
 
 The balances convert amounts and MJ per flowsheet time unit to rates per
-second. Pyomo generates difference equations with a unitless time interval,
+second. Reactive phase-amount equations are scaled by their initial amounts
+so that large vessels can use the default solver tolerances.
+Pyomo generates difference equations with a unitless time interval,
 so whole-model unit checks flag those rows. The tests check the remaining
 rows and compare seconds with minutes. Choose and refine the grid for the
 problem. The [40 s heat-step checks](tests/test_mscontactor_dynamics.py)
@@ -529,8 +568,16 @@ use constant heat capacities for numerical verification. Water/isobutanol
 runs exceed the source temperature and can exceed its pressure. Source
 warnings remain visible. These checks establish neither experimental accuracy
 nor unrestricted phase stability. The declared two phases must persist.
-Phase switching, charged or reacting stages, solids and prebuilt reaction
-packages are outside this dynamic model.
+The [reactive MEA checks](tests/test_mscontactor_reactive_dynamics.py)
+retain the declared L + V limit and source warnings above. For a 20 kW
+step over 40 s, the largest estimated error across temperature, pressure
+and both outlet rates at common 5 s points was 0.642% of the final
+response at 64 backward steps. This grid result applies to that test
+only. Removing the carbamate reaction adds an MEAH⁺–carbamate⁻ inventory.
+That check uses zero-valued test calorics for the spectator freedom and
+does not predict physical heats. Phase switching, charged nonreactive
+stages, reactive LL, solids and prebuilt reaction packages remain outside
+this dynamic model.
 
 ## Coupled cyipopt solves
 
