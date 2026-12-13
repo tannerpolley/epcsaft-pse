@@ -21,15 +21,19 @@ from epcsaft import (
     GAS_CONSTANT_J_PER_MOL_K,
     IdealCorrelation,
     IdealInterval,
+    IdealPolynomial,
     IdealShomate,
     Mixture,
     ThermochemistryRecord,
 )
 from epcsaft import equilibrium as eq
+from epcsaft.eos import property_asl_record
 from equilibrium_cases import liquids, reacting
 from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from pyomo.core.expr.numeric_expr import ExternalFunctionExpression  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import identify_components, identify_variables  # type: ignore[import-untyped]
 from test_conserved_energy import (
     AMINE,
     AMINEH,
@@ -54,7 +58,12 @@ from test_mscontactor_flows import (
     consistent_mea_masses,
 )
 
-from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
+from epcsaft_pse import (
+    adapt_mscontactor,
+    check_reactive_inlets,
+    get_coupled_cyipopt_solver,
+)
+from epcsaft_pse._contactor.energy import _subset_thermochemistry
 
 u = p.units
 T_LIQ_IN = 345.15
@@ -621,6 +630,200 @@ def test_two_stage_reactive_vl_cascade_with_side_feed_closes_single_enthalpy_bas
     assert abs((h_lin + h_side + h_vin + q1_spec) - h_col_out) <= 1e-8 * abs(h_col_out)
 
 
+def _assert_no_live_zero_asl_controls(m: Any) -> None:
+    """Every active ASL external function argument with a free Pyomo variable must be nonzero."""
+    for con in m.component_data_objects(p.Constraint, active=True, descend_into=True):
+        for call in identify_components(con.body, {ExternalFunctionExpression}):
+            for arg in call.args:
+                if isinstance(arg, str):
+                    continue
+                if any(True for _ in identify_variables(arg, include_fixed=False)):
+                    assert float(p.value(arg)) != 0.0, f"Live zero ASL control in {con.name}: {arg}"
+
+
+def test_lean_unloaded_liquid_and_spectator_ion_reactive_vl_stages_match_direct_tp_ph() -> None:
+    """Verify fixed unloaded CO2=0 liquid feed and 4-reaction conserved spectator carbamate balanced by AMINEH."""
+    model, target = mea_reference()
+    stage_prob = target(R_Q0)
+    anchor = eq.solve_equilibrium(model, stage_prob)
+    assert anchor.success and anchor.phase_count == 2
+
+    def build_and_verify(
+        case_model: Mixture,
+        case_prob: eq.Problem,
+        liq_feed: dict[str, float],
+        vap_feed: dict[str, float],
+        *,
+        counter_ion: str,
+        expected_h_liq: float,
+    ) -> Any:
+        liq_p = replace(case_prob, T=T_LIQ_IN, P=P_STAGE, feed=eq.Amounts(liq_feed), phases=case_prob.phases[:1])  # type: ignore[index]
+        liq_sol = eq.solve_equilibrium(case_model, liq_p)
+        assert liq_sol.success and liq_sol.phase_count == 1
+        h_liq_direct = _direct_system_enthalpy(case_model, liq_p, liq_sol)
+        assert h_liq_direct == pytest.approx(expected_h_liq, rel=1e-11, abs=1e-6)
+
+        vap_tot = sum(vap_feed.values())
+        vap_phase = replace(
+            case_prob.phases[1],  # type: ignore[index]
+            composition_guess=[vap_feed[k] / vap_tot for k in MEA[:3]],
+        )
+        vap_p = replace(
+            case_prob, T=T_VAP_IN, P=P_STAGE, feed=eq.Amounts(vap_feed), phases=[vap_phase], reactions=[], neutral_reference=None
+        )
+        vap_sol = eq.solve_equilibrium(case_model, vap_p)
+        assert vap_sol.success and vap_sol.phase_count == 1
+        h_in = math.fsum([h_liq_direct, _direct_system_enthalpy(case_model, vap_p, vap_sol)])
+
+        tp_direct = eq.solve_equilibrium(case_model, case_prob)
+        assert tp_direct.success and tp_direct.phase_count == 2
+        q_ind = _direct_system_enthalpy(case_model, case_prob, tp_direct) - h_in
+
+        ph_prob = replace(case_prob, T=eq.Free(350.15), enthalpy_j=h_in)
+        ph_direct = eq.solve_equilibrium(case_model, ph_prob)
+        assert ph_direct.success and ph_direct.phase_count == 2 and ph_direct.temperature is not None
+        ph_temp = float(ph_direct.temperature)
+
+        def make_model() -> tuple[Any, Any]:
+            m = p.ConcreteModel()
+            m.fs = FlowsheetBlock(dynamic=False)
+            m.fs.lp = FluidStreamParameters(phase="Liq", phase_kind="liquid", components=MEA)
+            m.fs.vp = FluidStreamParameters(phase="Vap", phase_kind="vapor", components=MEA[:3])
+            m.fs.unit = unit = MSContactor(
+                number_of_finite_elements=1,
+                streams={
+                    "liquid": {"property_package": m.fs.lp, "has_energy_balance": False, "has_pressure_balance": True},
+                    "vapor": {
+                        "property_package": m.fs.vp,
+                        "has_energy_balance": False,
+                        "has_pressure_balance": False,
+                        "flow_direction": FlowDirection.backward,
+                    },
+                },
+            )
+            for s, fd, t_in, p_idx in (("liquid", liq_feed, T_LIQ_IN, 0), ("vapor", vap_feed, T_VAP_IN, 1)):
+                inlet = getattr(unit, s + "_inlet_state")[0]
+                inlet.temperature.fix(t_in)
+                inlet.pressure.fix(P_STAGE)
+                x_init = tp_direct.phase_mole_fractions(p_idx)
+                for j in getattr(unit, s).component_list:
+                    inlet.flow[j].fix(fd.get(j, 0.0))
+                    getattr(unit, s)[0, 1].flow[j].set_value(tp_direct.amounts[p_idx] * x_init[MEA.index(j)])
+            ad = adapt_mscontactor(
+                unit,
+                model=case_model,
+                problem=case_prob,
+                temperature=R_Q0[0],
+                counter_ion=counter_ion,
+                identity_component=AMINE,
+                minimum_gap=0.01,
+                continuation=CONTINUATION,
+                engine_phases={"liquid": "L", "vapor": "V"},
+                energy=True,
+            )
+            return m, ad
+
+        # Isothermal duty parity
+        m_iso, ad_iso = make_model()
+        assert float(p.value(ad_iso.stages[0, 1].liquid_inlet_enthalpy.enthalpy)) == pytest.approx(
+            h_liq_direct, rel=1e-12, abs=0.0
+        )
+        _assert_no_live_zero_asl_controls(m_iso)
+        m_iso.fs.unit.liquid[0, 1].temperature.fix(R_Q0[0])
+        ad_iso.stages[0, 1].heat_duty.unfix()
+        _solve_energy(m_iso)
+        _assert_square_full_rank(m_iso)
+        assert float(p.value(ad_iso.stages[0, 1].heat_duty)) == pytest.approx(q_ind, rel=1e-8, abs=0.0)
+
+        # Adiabatic temperature and outlet species parity
+        m_ad, ad_ad = make_model()
+        _assert_no_live_zero_asl_controls(m_ad)
+        _solve_energy(m_ad)
+        _assert_square_full_rank(m_ad)
+        t_got = float(p.value(m_ad.fs.unit.liquid[0, 1].temperature))
+        assert abs(t_got - ph_temp) <= 1e-4
+        total_in = sum(liq_feed.values()) + sum(vap_feed.values())
+        for p_idx, s in ((0, "liquid"), (1, "vapor")):
+            st_out = getattr(m_ad.fs.unit, s)[0, 1]
+            x_exp = ph_direct.phase_mole_fractions(p_idx)
+            for j in st_out.component_list:
+                _assert_amount_parity(float(p.value(st_out.flow[j])), ph_direct.amounts[p_idx] * x_exp[MEA.index(j)], total_in)
+        audit = ad_ad.audit()[0, 1]
+        assert audit["cold"]["status"] == "same" and audit["charge"]["status"] == "passed"
+        assert all(c["status"] == "same" for c in audit["conserved_outlets"].values())
+        return m_ad.fs.unit
+
+    # 1. Fixed unloaded lean MEA liquid inlet (CO2=0) absorbing CO2 from vapor (native H_liq = -2,257,140.873632 J).
+    lean_liq = {CO2: 0.0, AMINE: LIQ_CONTROLS[1], WATER: LIQ_CONTROLS[2]}
+    lean_vap = {CO2: R_Q0[2], AMINE: VAP_CONTROLS[1], WATER: VAP_CONTROLS[2]}
+    build_and_verify(model, stage_prob, lean_liq, lean_vap, counter_ion=OH, expected_h_liq=-2257140.873632)
+
+    # 2. 4-reaction MEA (R4 omitted) with conserved spectator carbamate balanced by protonated MEA
+    # (native H_liq = -2,398,896.516658 J), verified for both OH- and AMINEH+ counter-ion elimination.
+    rxns_no_r4 = [rx for idx, rx in enumerate(stage_prob.reactions) if idx != 3]
+    tc_base = _subset_thermochemistry(property_asl_record(model), MEA, MEA)
+    assert tc_base is not None
+    zero_iv = IdealInterval(
+        250.0, 500.0, True, True, IdealCorrelation(IdealPolynomial([0.0], 298.15, 0.0, 0.0), tc_base.standard_pressure)
+    )
+    ivs = list(tc_base.component_intervals)
+    ivs[MEA.index(CARBAMATE)] = [zero_iv]
+    ivs[MEA.index(OH)] = [zero_iv]
+    model_4rxn = Mixture(model.parameters, thermochemistry=ThermochemistryRecord(tc_base.standard_pressure, ivs))
+
+    spec_liq = {CO2: 0.300, AMINE: 0.990, WATER: 7.800000000000001, AMINEH: 0.01, CARBAMATE: 0.01}
+    spec_vap = dict(zip(MEA[:3], VAP_CONTROLS, strict=True))
+    prob_4rxn = replace(
+        stage_prob,
+        reactions=rxns_no_r4,
+        feed=eq.Amounts({k: spec_liq.get(k, 0.0) + spec_vap.get(k, 0.0) for k in MEA}),
+    )
+    for ci in (OH, AMINEH):
+        u_solved = build_and_verify(
+            model_4rxn, prob_4rxn, spec_liq, spec_vap, counter_ion=ci, expected_h_liq=-2398896.516658
+        )
+        assert float(p.value(u_solved.liquid[0, 1].flow[CARBAMATE])) == pytest.approx(0.01, rel=1e-10, abs=0.0)
+
+    # Without a caloric reference for the spectator freedom, native reference_unavailable diagnostic is preserved.
+    m_missing_ref = p.ConcreteModel()
+    m_missing_ref.fs = FlowsheetBlock(dynamic=False)
+    m_missing_ref.fs.lp = FluidStreamParameters(phase="Liq", phase_kind="liquid", components=MEA)
+    m_missing_ref.fs.vp = FluidStreamParameters(phase="Vap", phase_kind="vapor", components=MEA[:3])
+    m_missing_ref.fs.unit = u_missing = MSContactor(
+        number_of_finite_elements=1,
+        streams={
+            "liquid": {"property_package": m_missing_ref.fs.lp, "has_energy_balance": False, "has_pressure_balance": True},
+            "vapor": {
+                "property_package": m_missing_ref.fs.vp,
+                "has_energy_balance": False,
+                "has_pressure_balance": False,
+                "flow_direction": FlowDirection.backward,
+            },
+        },
+    )
+    for s, fd, t_in, p_idx in (("liquid", spec_liq, T_LIQ_IN, 0), ("vapor", spec_vap, T_VAP_IN, 1)):
+        st_in = getattr(u_missing, s + "_inlet_state")[0]
+        st_in.temperature.fix(t_in)
+        st_in.pressure.fix(P_STAGE)
+        x_a = anchor.phase_mole_fractions(p_idx)
+        for j in getattr(u_missing, s).component_list:
+            st_in.flow[j].fix(fd.get(j, 0.0))
+            getattr(u_missing, s)[0, 1].flow[j].set_value(anchor.amounts[p_idx] * x_a[MEA.index(j)])
+    with pytest.raises(RuntimeError, match=r"epcsaft_equilibrium:reference_unavailable:system\.enthalpy"):
+        adapt_mscontactor(
+            u_missing,
+            model=model,
+            problem=prob_4rxn,
+            temperature=R_Q0[0],
+            counter_ion=OH,
+            identity_component=AMINE,
+            minimum_gap=0.01,
+            continuation=CONTINUATION,
+            engine_phases={"liquid": "L", "vapor": "V"},
+            energy=True,
+        )
+
+
 def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> None:
     """Verify missing-caloric, charge, G1, fixed-inlet, post-attach drift, mass, and deferred S4c-2 LL guards."""
     model, target = mea_reference()
@@ -732,12 +935,19 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match=r"liquid_inlet_state.*Charge imbalance"):
         adapt_mscontactor(u_cancel, model=model, **base_kwargs)
 
-    # 4. Zero conserved control on reactive liquid inlet and zero free vapor species are refused (G1).
-    _, unit_zero_ctrl = fresh_unit()
-    unit_zero_ctrl.liquid_inlet_state[0].flow[CO2].fix(0.0)
-    unit_zero_ctrl.vapor_inlet_state[0].flow[CO2].fix(R_Q0[2])
-    with pytest.raises(ValueError, match=r"conserved reactive inlet control carbon-dioxide.*G1"):
-        adapt_mscontactor(unit_zero_ctrl, model=model, **base_kwargs)
+    # 4. Zero-total reactive liquid inlet is refused, and real G1 live-zero coordinates are refused on liquid, vapor,
+    # and interstage streams.
+    _, unit_zero_tot = fresh_unit()
+    for j in MEA:
+        unit_zero_tot.liquid_inlet_state[0].flow[j].fix(0.0)
+    with pytest.raises(ValueError, match="energy=True inlet requires positive total flow"):
+        adapt_mscontactor(unit_zero_tot, model=model, **base_kwargs)
+
+    _, unit_zero_free_liq = fresh_unit()
+    unit_zero_free_liq.liquid_inlet_state[0].flow[CO2].unfix()
+    unit_zero_free_liq.liquid_inlet_state[0].flow[CO2].set_value(0.0)
+    with pytest.raises(ValueError, match=r"carbon-dioxide is initialized at 0.*G1"):
+        adapt_mscontactor(unit_zero_free_liq, model=model, **base_kwargs)
 
     _, unit_zero_vap = fresh_unit()
     unit_zero_vap.vapor_inlet_state[0].flow[AMINE].unfix()
@@ -745,7 +955,49 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match=r"monoethanolamine is initialized at 0.*G1"):
         adapt_mscontactor(unit_zero_vap, model=model, **base_kwargs)
 
-    # 5. Pre-fixed stage outlet temperature and unfixed reactive liquid inlet temperature are refused.
+    rxns_no_r4 = [rx for idx, rx in enumerate(stage_prob.reactions) if idx != 3]
+    tc_base = _subset_thermochemistry(property_asl_record(model), MEA, MEA)
+    assert tc_base is not None
+    zero_iv = IdealInterval(
+        250.0, 500.0, True, True, IdealCorrelation(IdealPolynomial([0.0], 298.15, 0.0, 0.0), tc_base.standard_pressure)
+    )
+    ivs_4 = list(tc_base.component_intervals)
+    ivs_4[MEA.index(CARBAMATE)] = [zero_iv]
+    ivs_4[MEA.index(OH)] = [zero_iv]
+    model_4 = Mixture(model.parameters, thermochemistry=ThermochemistryRecord(tc_base.standard_pressure, ivs_4))
+    prob_4_zero = replace(stage_prob, reactions=rxns_no_r4)
+    anc = eq.solve_equilibrium(model, stage_prob)
+    m_2s = p.ConcreteModel()
+    m_2s.fs = FlowsheetBlock(dynamic=False)
+    m_2s.fs.lp = FluidStreamParameters(phase="Liq", phase_kind="liquid", components=MEA)
+    m_2s.fs.vp = FluidStreamParameters(phase="Vap", phase_kind="vapor", components=MEA[:3])
+    m_2s.fs.unit = u_2s = MSContactor(
+        number_of_finite_elements=2,
+        streams={
+            "liquid": {"property_package": m_2s.fs.lp, "has_energy_balance": False, "has_pressure_balance": True},
+            "vapor": {
+                "property_package": m_2s.fs.vp,
+                "has_energy_balance": False,
+                "has_pressure_balance": False,
+                "flow_direction": FlowDirection.backward,
+            },
+        },
+    )
+    for s, ctrls, t_in in (("liquid", LIQ_CONTROLS, T_LIQ_IN), ("vapor", VAP_CONTROLS, T_VAP_IN)):
+        st_b = getattr(u_2s, s + "_inlet_state")[0]
+        st_b.temperature.fix(t_in)
+        st_b.pressure.fix(P_STAGE)
+        for j in getattr(u_2s, s).component_list:
+            st_b.flow[j].fix(dict(zip(MEA[:3], ctrls, strict=True)).get(j, 0.0))
+    for e_idx in (1, 2):
+        for p_idx, s in ((0, "liquid"), (1, "vapor")):
+            x_a = anc.phase_mole_fractions(p_idx)
+            for j in getattr(u_2s, s).component_list:
+                getattr(u_2s, s)[0, e_idx].flow[j].set_value(anc.amounts[p_idx] * x_a[MEA.index(j)])
+    with pytest.raises(ValueError, match=r"carbamate-anion is initialized at 0.*G1"):
+        adapt_mscontactor(u_2s, model=model_4, **(base_kwargs | {"problem": prob_4_zero}))
+
+    # 5. Pre-fixed stage outlet temperature and unfixed reactive liquid inlet temperature or flow are refused.
     _, unit_fixed_out = fresh_unit()
     unit_fixed_out.liquid[0, 1].temperature.fix(R_Q0[0])
     with pytest.raises(ValueError, match="must be unfixed before adapt_mscontactor"):
@@ -756,12 +1008,43 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match="single-phase reactive inlet temperature must be fixed"):
         adapt_mscontactor(unit_live_lin, model=model, **base_kwargs)
 
-    # 6. Post-attachment mutation or unfixing of a single-phase reactive inlet is caught before solve.
+    _, unit_live_flow = fresh_unit()
+    unit_live_flow.liquid_inlet_state[0].flow[AMINE].unfix()
+    with pytest.raises(ValueError, match="single-phase reactive inlet flow must be fixed"):
+        adapt_mscontactor(unit_live_flow, model=model, **base_kwargs)
+
+    # 6. Post-attachment mutation or unfixing of single-phase reactive inlet T, P, or any weight/flow is caught.
     m_drift, unit_drift = fresh_unit()
     adapt_mscontactor(unit_drift, model=model, **base_kwargs)
     unit_drift.liquid_inlet_state[0].temperature.fix(T_LIQ_IN + 1.0)
     with pytest.raises(ValueError, match="differs from attached"):
         _solve_energy(m_drift)
+    unit_drift.liquid_inlet_state[0].temperature.fix(T_LIQ_IN)
+    unit_drift.liquid_inlet_state[0].flow[CO2].fix(LIQ_CONTROLS[0] + 0.01)
+    with pytest.raises(ValueError, match="differs from attached"):
+        check_reactive_inlets(m_drift)
+    unit_drift.liquid_inlet_state[0].flow[CO2].fix(LIQ_CONTROLS[0])
+    # Conserved-inventory-preserving mutation of individual weights (missed by reduced-control guards) is also caught.
+    unit_drift.liquid_inlet_state[0].flow[CO2].fix(LIQ_CONTROLS[0] - 0.01)
+    unit_drift.liquid_inlet_state[0].flow[AMINE].fix(LIQ_CONTROLS[1] - 0.02)
+    unit_drift.liquid_inlet_state[0].flow[AMINEH].fix(0.01)
+    unit_drift.liquid_inlet_state[0].flow[CARBAMATE].fix(0.01)
+    with pytest.raises(ValueError, match="differs from attached"):
+        check_reactive_inlets(m_drift)
+    unit_drift.liquid_inlet_state[0].flow[CO2].fix(LIQ_CONTROLS[0])
+    unit_drift.liquid_inlet_state[0].flow[AMINE].fix(LIQ_CONTROLS[1])
+    unit_drift.liquid_inlet_state[0].flow[AMINEH].fix(0.0)
+    unit_drift.liquid_inlet_state[0].flow[CARBAMATE].fix(0.0)
+    for j in MEA:
+        unit_drift.liquid_inlet_state[0].flow[j].fix(0.0)
+    with pytest.raises(ValueError, match="energy=True inlet requires positive total flow"):
+        check_reactive_inlets(m_drift)
+    for j in MEA:
+        unit_drift.liquid_inlet_state[0].flow[j].fix(dict(zip(MEA[:3], LIQ_CONTROLS, strict=True)).get(j, 0.0))
+    unit_drift.liquid_inlet_state[0].flow[AMINE].unfix()
+    with pytest.raises(ValueError, match="unfixed after attachment"):
+        check_reactive_inlets(m_drift)
+    unit_drift.liquid_inlet_state[0].flow[AMINE].fix(LIQ_CONTROLS[1])
     unit_drift.liquid_inlet_state[0].temperature.unfix()
     with pytest.raises(ValueError, match="unfixed after attachment"):
         _solve_energy(m_drift)

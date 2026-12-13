@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-import numpy as np
 from epcsaft import (
     IdealCorrelation,
     IdealDIPPR107,
@@ -30,7 +29,6 @@ from pyomo.environ import units as u
 from ..block import EpcsaftBlock, EpcsaftBlockData
 from ..composition import Composition, elimination_coefficients, magnitude
 from .flows import MOLAR_FLOW, to_molar_flow
-from .imposed_rows import _PIVOT_TOL, _residual_projection
 from .streams import fluid_phases
 
 _G1 = (
@@ -121,12 +119,21 @@ def precheck_energy_inlets(
                 for attr in ("temperature", "pressure"):
                     if getattr(st, attr, None) is None:
                         raise ValueError(f"{st.name} needs {attr} for the energy=True inlet enthalpy")
+                total_flow = 0.0
                 for j in names:
                     if j not in st.component_list:
                         continue
                     term = to_molar_flow(st.get_material_flow_terms(phase, j), j, molar_masses)
-                    if value(term) == 0 and any(True for _ in identify_variables(term, include_fixed=False)):
+                    val_j = float(value(term))
+                    if not math.isfinite(val_j) or val_j < 0.0:
+                        raise ValueError(
+                            f"{st.name}: species {j} flow must be finite and nonnegative, got {val_j:g} mol/s"
+                        )
+                    if val_j == 0.0 and any(True for _ in identify_variables(term, include_fixed=False)):
                         raise ValueError(f"{st.name}: present free species {j} is initialized at 0; {_G1}")
+                    total_flow += val_j
+                if not math.isfinite(total_flow) or total_flow <= 0.0:
+                    raise ValueError(f"{st.name}: energy=True inlet requires positive total flow")
 
 
 def _read_netstrings(text: str) -> list[str]:
@@ -285,11 +292,12 @@ def _reactive_liquid_inlet_enthalpy(
     charge_tolerance: float | None = None,
     effective_pressure: Any = None,
 ) -> Any:
-    """Evaluate single-phase reactive liquid ``SystemEnthalpy`` (W) on conserved positive controls."""
+    """Evaluate fixed single-phase reactive liquid ``SystemEnthalpy`` (W) from direct electroneutral amounts."""
     for attr in ("temperature", "pressure"):
         if getattr(state, attr, None) is None:
             raise ValueError(f"{state.name} needs {attr} for the energy=True inlet enthalpy")
     assert liq_phase.support is not None
+    liq_set = set(liq_phase.support)
     all_ids = tuple(model.component_ids)
     inv_names = {native: fs for fs, native in names.items()}
     fs_keys = tuple(inv_names[cid] for cid in all_ids)
@@ -328,6 +336,8 @@ def _reactive_liquid_inlet_enthalpy(
         ci_idx = all_ids.index(ci_native)
         elim = elimination_coefficients(charges, ci_native)
         w_exprs[ci_idx] = sum((coeff * raw_flows[all_ids.index(k)] for k, coeff in elim.items()), 0 * MOLAR_FLOW)
+    elif counter_ion is not None:
+        raise ValueError("counter_ion requires a charged model")
 
     comp = Composition(
         fs_keys,
@@ -337,13 +347,15 @@ def _reactive_liquid_inlet_enthalpy(
         counter_ion if ci_idx is not None else None,
     )
 
-    def _check_inlet_flows() -> None:
+    def _check_inlet_flows() -> tuple[tuple[float, ...], tuple[float, ...]]:
+        raw_vals: list[float] = []
         for j_key, term in zip(fs_keys, raw_flows, strict=True):
             v_i = float(value(term))
             if not math.isfinite(v_i) or v_i < 0.0:
                 raise ValueError(
                     f"{state.name}: species {j_key} flow must be finite and nonnegative, got {v_i:g} mol/s"
                 )
+            raw_vals.append(v_i)
         if comp.counter_ion is not None:
             delta = comp.imbalance()
             if not delta <= tol:
@@ -351,54 +363,26 @@ def _reactive_liquid_inlet_enthalpy(
                     f"{state.name}: Charge imbalance for {comp.counter_ion}: {delta:g} exceeds charge_tolerance {tol:g}"
                 )
             eliminated = float(value(comp.weights[comp.counter_ion]))
-            if eliminated < 0.0:
+            if not math.isfinite(eliminated) or eliminated < 0.0:
                 raise ValueError(f"{state.name}: Negative eliminated weight for {comp.counter_ion}: {eliminated:g}")
+        weights: list[float] = []
+        for cid, j_key, w_expr in zip(all_ids, fs_keys, w_exprs, strict=True):
+            w_i = float(value(w_expr))
+            if not math.isfinite(w_i) or w_i < 0.0:
+                raise ValueError(
+                    f"{state.name}: species {j_key} weight must be finite and nonnegative, got {w_i:g} mol/s"
+                )
+            if w_i > 0.0 and cid not in liq_set:
+                raise ValueError(
+                    f"{state.name}: positive weight for {j_key} ({cid}) outside declared liquid support {liq_phase.name!r}"
+                )
+            weights.append(w_i)
+        total_flow = math.fsum(weights)
+        if not math.isfinite(total_flow) or total_flow <= 0.0:
+            raise ValueError(f"{state.name}: energy=True inlet requires positive total flow")
+        return tuple(weights), tuple(raw_vals)
 
-    _check_inlet_flows()
-
-    n_rxn = len(problem.reactions)
-    stoich = np.array(
-        [[float(r.stoichiometry.get(cid, 0.0)) for r in problem.reactions] for cid in all_ids],
-        dtype=float,
-    )
-    liq_set = set(liq_phase.support)
-    indep = [i for i, cid in enumerate(all_ids) if cid in liq_set and i != ci_idx]
-    piv_pool = [i for i in indep if z_list[i] != 0] + [i for i in indep if z_list[i] == 0]
-    piv_indices: list[int] = []
-    basis: list[np.ndarray] = []
-    for idx in piv_pool:
-        row_vec = stoich[idx, :]
-        row_scale = float(np.linalg.norm(row_vec))
-        if row_scale == 0.0:
-            continue
-        nrm, proj = _residual_projection(row_vec / row_scale, basis)
-        if nrm > _PIVOT_TOL:
-            piv_indices.append(idx)
-            basis.append(proj / nrm)
-            if len(piv_indices) == n_rxn:
-                break
-    if len(piv_indices) != n_rxn:
-        raise ValueError("Dependent reactions on declared liquid phase")
-
-    piv_set = set(piv_indices)
-    ctrl_indices = [i for i in indep if i not in piv_set]
-    reduction = stoich[ctrl_indices, :] @ np.linalg.inv(stoich[piv_indices, :]) if n_rxn else np.empty((len(ctrl_indices), 0))
-
-    ctrl_exprs: list[Any] = []
-    ctrl_vals: list[float] = []
-    for k, c_idx in enumerate(ctrl_indices):
-        expr = w_exprs[c_idx] - sum(
-            (float(reduction[k, r]) * w_exprs[piv_indices[r]] for r in range(n_rxn) if reduction[k, r] != 0.0),
-            0 * MOLAR_FLOW,
-        )
-        u_val = float(value(expr))
-        if not math.isfinite(u_val) or u_val <= 0.0:
-            raise ValueError(
-                f"{state.name}: conserved reactive inlet control {all_ids[c_idx]} must be strictly positive, "
-                f"got {u_val:g} mol/s; {_G1}"
-            )
-        ctrl_exprs.append(expr)
-        ctrl_vals.append(u_val)
+    saved_weights, saved_raw = _check_inlet_flows()
 
     p_source = state.pressure if effective_pressure is None else effective_pressure
     t_expr = magnitude(state.temperature, u.K)
@@ -415,9 +399,7 @@ def _reactive_liquid_inlet_enthalpy(
     if not math.isfinite(t_val) or t_val <= 0.0 or not math.isfinite(p_val) or p_val <= 0.0:
         raise ValueError(f"{state.name}: temperature ({t_val:g} K) and pressure ({p_val:g} Pa) must be positive")
 
-    feed_map = dict.fromkeys(all_ids, 0.0)
-    for c_idx, u_val in zip(ctrl_indices, ctrl_vals, strict=True):
-        feed_map[all_ids[c_idx]] = u_val
+    feed_map = dict(zip(all_ids, saved_weights, strict=True))
     liq_problem = replace(problem, T=t_val, P=p_val, feed=eq.Amounts(feed_map), phases=[liq_phase])
     central = eq.solve_equilibrium(model, liq_problem)
     if not central.success or central.phase_count != 1:
@@ -433,26 +415,29 @@ def _reactive_liquid_inlet_enthalpy(
 
     holder = Block(concrete=True)
     holder.enthalpy = Param(initialize=float(action.value), units=u.W, mutable=True)
-    ctrl_names = tuple(all_ids[i] for i in ctrl_indices)
-    saved_controls = tuple(ctrl_vals)
 
     def _guard() -> None:
         for label, expr in (("temperature", t_expr), ("pressure", p_expr), *(("flow", f) for f in flow_terms_in_stream)):
             if any(True for _ in identify_variables(expr, include_fixed=False)):
                 raise ValueError(f"{state.name}: single-phase reactive inlet {label} was unfixed after attachment")
-        _check_inlet_flows()
+        cur_weights, cur_raw = _check_inlet_flows()
         cur_t, cur_p = float(value(t_expr)), float(value(p_expr))
         if cur_t != t_val or cur_p != p_val:
             raise ValueError(
                 f"{state.name}: single-phase reactive inlet (T, P)=({cur_t:g} K, {cur_p:g} Pa) "
                 f"differs from attached ({t_val:g} K, {p_val:g} Pa)"
             )
-        for cname, cexpr, ref_u in zip(ctrl_names, ctrl_exprs, saved_controls, strict=True):
-            cur_u = float(value(cexpr))
-            if cur_u != ref_u:
+        for cid, cur_w, ref_w in zip(all_ids, cur_weights, saved_weights, strict=True):
+            if cur_w != ref_w:
                 raise ValueError(
-                    f"{state.name}: single-phase reactive inlet conserved control {cname}={cur_u:g} mol/s "
-                    f"differs from attached {ref_u:g} mol/s"
+                    f"{state.name}: single-phase reactive inlet weight {cid}={cur_w:g} mol/s "
+                    f"differs from attached {ref_w:g} mol/s"
+                )
+        for j_key, cur_r, ref_r in zip(fs_keys, cur_raw, saved_raw, strict=True):
+            if cur_r != ref_r:
+                raise ValueError(
+                    f"{state.name}: single-phase reactive inlet flow {j_key}={cur_r:g} mol/s "
+                    f"differs from attached {ref_r:g} mol/s"
                 )
 
     holder.__dict__["_reactive_inlet_guard"] = _guard
@@ -546,6 +531,12 @@ def close_stage_energy_balances(
                 elif reactive:
                     upstream_e = liq_outlet_stage.get((t, id(st))) if kind == "inlet" else None
                     if upstream_e is not None:
+                        for j in names:
+                            if j not in st.component_list:
+                                continue
+                            term = to_molar_flow(st.get_material_flow_terms(phases[s], j), j, molar_masses)
+                            if value(term) == 0 and any(True for _ in identify_variables(term, include_fixed=False)):
+                                raise ValueError(f"{st.name}: present free species {j} is initialized at 0; {_G1}")
                         assert vap_stream is not None
                         prev_stage = stages[t, upstream_e]
                         prev_vap_out = states_by_stage[t, upstream_e][vap_stream][1]

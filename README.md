@@ -377,13 +377,20 @@ species; a missing inlet or stage caloric basis refuses attachment.
 - On vapor streams, H_in evaluates the compatible neutral vapor record for the
   declared vapor support on `phase="vapor"`, avoiding a two-phase branch on a
   single-phase gas.
-- On reactive VL stages, boundary and side liquid feeds equilibrate as
-  single-phase reactive liquids on strictly positive conserved inventory controls
-  (fixed at attachment and checked read-only by `check_reactive_inlets` before
-  coupled solves, with strict electroneutrality and no silent control
-  projection). Interstage reactive liquid streams close through the upstream
-  stage's `system_enthalpy − H_vapor` so no vanishing vapor phase is evaluated
-  on a two-phase branch.
+- On reactive VL stages, boundary and side liquid feeds must have fixed positive
+  temperature and pressure and fixed nonnegative species flows with positive
+  total flow, electroneutrality within `charge_tolerance`, and nonnegative
+  eliminated counter-ion weight. Their validated electroneutral weights map
+  directly to native `eq.Amounts` for single-phase reactive liquid
+  `SystemEnthalpy` at attachment, admitting fixed zero-inventory species (such
+  as unloaded lean amine with zero liquid CO₂) and conserved spectator ions
+  balanced by their counter-ions without introducing live zero ASL controls.
+  `check_reactive_inlets` verifies read-only before coupled solves that fixed
+  temperature, pressure, electroneutrality and all inlet weights and flows
+  remain unmutated. Interstage reactive liquid streams close through the
+  upstream stage's `system_enthalpy − H_vapor` (refusing any free interstage
+  species initialized at exact 0 under G1) so no vanishing vapor phase is
+  evaluated on a two-phase branch.
 
 Absent or zero-fixed species on property-mode inlets enter as the constant 0 (a
 structural zero), while a present free species initialized at exact 0 or a
