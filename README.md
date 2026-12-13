@@ -292,7 +292,7 @@ PrOMMiS `Precipitator` linked to an equilibrium state.
 
 ## MSContactor equilibrium stages
 
-Use two steady-state liquid–liquid or vapor–liquid streams with distinct
+For steady stages, use two liquid–liquid or vapor–liquid streams with distinct
 property-package phases and at least one boundary feed. Use either
 `MaterialFlowBasis.molar` or `MaterialFlowBasis.mass`. Disable both stream energy balances and enable a
 pressure balance on at most one stream (which must carry a feed). When one
@@ -443,6 +443,94 @@ provider-source `DomainWarning` messages remain visible, and unrestricted
 stability reports a descending second-liquid trial (~98.9 wt% unloaded-basis
 MEA, outside the 30 wt% qualification). Reactive two-liquid stage energy
 (S4c-2) remains deferred.
+
+### Fixed-volume dynamics (`volume` and `energy=True`)
+
+For neutral, nonreactive liquid–liquid or liquid–vapor stages, build a
+`FlowsheetBlock(dynamic=True, time_set=grid, time_units=...)` with **every**
+time point. Build the `MSContactor` on it with `dynamic=False, has_holdup=False`
+and both pressure and energy balances disabled on both streams. This leaves
+one set of differential inventories per stage. Initialize the boundary and
+side feeds at each time. Both outlets need free temperature and pressure
+variables. PyNumero ASL is required at attachment for the scaled rank check.
+
+For example, with streams named `liquid` and `vapor`, the caller can supply a
+residence time, a valve coefficient in mol/(s Pa) and a downstream pressure.
+These three inputs carry Pyomo units.
+
+```python
+import pyomo.environ as p
+from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
+
+def outlets(stage, t, e):
+    return (
+        stage.outlet_rate["liquid"] == stage.phase_amount["liquid"] / residence_time,
+        stage.outlet_rate["vapor"] == valve_coefficient * (stage.pressure - downstream_pressure),
+    )
+
+adapter = adapt_mscontactor(
+    m.fs.contactor, model=mixture, problem=problem, identity_component="ethane",
+    temperature=T0, pressure=pressure_guess, energy=True, volume=V,
+    initial_holdup=species_moles, outlet_closure=outlets, initial="state",
+)
+d = m.fs.contactor.equilibrium_dynamics
+for (t, e), duty in d.heat_duty.items():
+    duty.fix(heat_input_watts[t, e])
+time = m.fs.time
+p.TransformationFactory("dae.finite_difference").apply_to(
+    m, wrt=time, nfe=len(time) - 1, scheme="BACKWARD",
+)
+result = get_coupled_cyipopt_solver(m).solve(m)
+```
+
+Supply a positive `volume` (m³) and an `initial_holdup` mapping from flowsheet
+species to positive amounts (mol), each common to all stages or indexed by
+element. The native fixed-temperature, fixed-volume flash uses `pressure`
+as a guess. With `initial="state"`, the adapter fixes the initial species
+amounts and energy. With `initial="steady"`, it fixes their derivatives to
+zero and uses the supplied amounts and temperature as guesses. Pressure
+remains free in both cases.
+
+The callback returns exactly two algebraic equalities per stage and time.
+It can use `temperature`, `pressure`, `phase_amount[stream]` (mol),
+`phase_volume[stream]` (m³) and `outlet_rate[stream]` (mol/s). It owns
+the outlet policy and its operating range. The adapter checks the algebraic
+Jacobian at the initial point and the steady Jacobian for a steady start.
+Both checks hold caller inputs constant, including free variables the
+callback adds to the stage. Prescribing level instead of determining
+both rates can increase the differential index and is refused. Two constant
+rates can pass the state check and fail the steady check. The coupled solver
+calls `check_dynamic_contactor(m)` before solving. Call it directly before
+using another solver. A changed grid, missing backward differences,
+missing or inactive closures or balances, or altered initial conditions
+require correction.
+A boundary or side-feed species fixed at zero when attached is omitted
+from the inlet enthalpy record. Rebuild the contactor before unfixing
+that flow or specifying a nonzero value at that time point.
+
+Each stage uses the Engine split of its inventory at its own T and P.
+The phase volumes sum to V. The stored energy is **U = H − P V**, with
+`system_enthalpy` and `energy_holdup` in MJ. The pressure term changes even
+at constant volume. Outlet species rates equal phase mole fractions times
+the outlet molar rate, converted to mass on mass ports. The second phase's
+molar enthalpy comes from its property record and the first follows from
+`(H − N₂ h₂) / N₁`. Each outlet carries its own rate times molar enthalpy,
+reused by the receiving stage. Boundary and side feeds use their own inlet
+states. Heat duty is positive into the stage and defaults to zero W. There
+is no shaft or hydraulic work. The original stream material balances are
+inactive and transfer variables are fixed to zero.
+
+The balances convert amounts and MJ per flowsheet time unit to rates per
+second. Pyomo generates difference equations with a unitless time interval,
+so whole-model unit checks flag those rows. The tests check the remaining
+rows and compare seconds with minutes. Choose and refine the grid for the
+problem. The [40 s heat-step checks](tests/test_mscontactor_dynamics.py)
+use constant heat capacities for numerical verification. Water/isobutanol
+runs exceed the source temperature and can exceed its pressure. Source
+warnings remain visible. These checks establish neither experimental accuracy
+nor unrestricted phase stability. The declared two phases must persist.
+Phase switching, charged or reacting stages, solids and prebuilt reaction
+packages are outside this dynamic model.
 
 ## Coupled cyipopt solves
 

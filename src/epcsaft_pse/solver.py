@@ -36,6 +36,7 @@ from pyomo.opt import SolverResults, TerminationCondition  # type: ignore[import
 from pyomo.opt.results.solution import Solution  # type: ignore[import-untyped]
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
 
+from ._contactor.dynamics import check_dynamic_contactor
 from ._contactor.energy import check_reactive_inlets
 from ._contactor.solids import check_solid_branches
 from .block import EpcsaftBlockData, check_activity_reference
@@ -318,6 +319,7 @@ def get_coupled_cyipopt_solver(
     solve = solver.solve
 
     def checked_solve(blk: Any, *args: Any, **kwargs: Any) -> Any:
+        check_dynamic_contactor(blk)
         check_activity_reference(blk)
         check_enthalpy_consumers(blk)
         check_reactive_inlets(blk)

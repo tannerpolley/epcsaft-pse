@@ -1,6 +1,6 @@
 """One isothermal vapor–liquid stage with a free pure solid removed at the liquid port."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from math import fsum, inf, isfinite
@@ -54,9 +54,9 @@ def admit_solid(problem: eq.Problem, *, model: Mixture | None, energy: bool = Fa
 
 
 @contextmanager
-def preserve_initialization(unit: Any, solids: Sequence[eq.Solid]) -> Iterator[None]:
+def preserve_initialization(unit: Any, enabled: bool) -> Iterator[None]:
     """An earlier stage may have seeded interstage flows before a later selection fails."""
-    if not solids:
+    if not enabled:
         yield
         return
     saved = [(v, v.value, v.stale, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(Var)]

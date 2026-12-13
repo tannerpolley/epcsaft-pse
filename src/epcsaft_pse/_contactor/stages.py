@@ -149,7 +149,7 @@ class ContactorEquilibrium:
 
 
 def require_unstaged(unit: Any) -> None:
-    if hasattr(unit, "equilibrium_stages"):
+    if hasattr(unit, "equilibrium_stages") or hasattr(unit, "equilibrium_dynamics"):
         raise ValueError("MSContactor already has equilibrium stages")
 
 

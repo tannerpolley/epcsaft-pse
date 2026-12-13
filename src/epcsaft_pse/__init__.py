@@ -1,5 +1,6 @@
 """Process systems engineering interfaces for the ePC-SAFT Engine."""
 
+from ._contactor.dynamics import check_dynamic_contactor as check_dynamic_contactor
 from ._contactor.solids import check_solid_branches as check_solid_branches
 from .adapters import adapt_generic as adapt_generic
 from .adapters import adapt_mcas as adapt_mcas
