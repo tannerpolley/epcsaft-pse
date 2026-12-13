@@ -91,6 +91,7 @@ class Composition:
     weights: dict[str, Any]  # electroneutral callback expressions
     charges: dict[str, int]
     counter_ion: str | None
+    solvent_index: int | None = None  # Engine position, including the legacy aqueous default
 
     def imbalance(self) -> float:
         ion = self.counter_ion
@@ -134,9 +135,12 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
 
     # The solvent may be absent from a molality stream; classify using a solute.
     solvent = config.solvent if config.solvent is not None else inverse.get("water")
+    if solvent is not None and (solvent not in charges or charges[solvent]):
+        raise ValueError("solvent must name a neutral flowsheet species")
+    solvent_index = keys.index(solvent) if solvent is not None else None
     probe = next((k for k in keys if k != solvent), keys[0])
     basis = _basis(at(probe), config.basis)
-    if basis == "molality" and (solvent not in keys or charges[solvent]):
+    if basis == "molality" and solvent is None:
         raise ValueError("Molality requires a neutral solvent specified by flowsheet key")
     unit = _BASES[basis][1]
     mass_basis = basis in ("mass_flow", "mass_concentration")
@@ -175,4 +179,4 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
         weights[ion] = 0.0
         for k, a in elimination_coefficients(charges, ion).items():
             weights[ion] = weights[ion] + a * supplied[k]
-    return Composition(keys, supplied, weights, charges, ion), floor_variables
+    return Composition(keys, supplied, weights, charges, ion, solvent_index), floor_variables

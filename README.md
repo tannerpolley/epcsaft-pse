@@ -33,7 +33,8 @@ platforms enter support only after qualified candidate and release verification.
 
 Attach an EpcsaftBlock to a Pyomo model or IDAES flowsheet. Supply an Engine
 Mixture with the desired parameter and thermochemistry records. This example
-binds osmotic pressure to an existing variable on a liquid brine flowsheet.
+binds the constant-volume osmotic pressure estimate to an existing variable
+on a liquid brine flowsheet at 1 bar.
 
 ```python
 from epcsaft_pse import EpcsaftBlock
@@ -43,8 +44,11 @@ m.brine = EpcsaftBlock(
     state={"temperature": sb.temperature, "pressure": sb.pressure},
     composition=sb.flow_mol_phase_comp, index=("Liq",),
     species={"H2O": "water", "Na_+": "sodium-cation", "Cl_-": "chloride-anion"},
-    counter_ion="Cl_-",
-    outputs={("osmotic_pressure", None): m.osmotic_pressure, ("water_activity", None): None},
+    counter_ion="Cl_-", solvent="H2O",
+    outputs={
+        ("osmotic_pressure_constant_volume", None): m.osmotic_pressure,
+        ("water_activity", None): None,
+    },
 )
 m.brine.initialize()
 water_activity = m.brine.outputs["water_activity", None]
@@ -61,15 +65,46 @@ flowsheet solvent name. Bare state inputs use K and Pa. By default ion_floor
 (1e-20) sets positive lower bounds on directly supplied ion variables in their
 flowsheet units (pass ion_floor=None to leave bounds unchanged).
 
-The outputs density (mol/m³), molar_enthalpy (J/mol, requires thermochemistry),
-ln_fugacity_coefficient (by flowsheet species), water_activity, ln_water_activity
-and osmotic_pressure (Pa) use the declared phase, liquid by default. For
+The outputs density (mol/m³), molar_enthalpy (J/mol, requires thermochemistry)
+and ln_fugacity_coefficient (by flowsheet species) use the declared phase,
+liquid by default. For
 saturation_index, supply Engine solids and their neutral_reference and index the
 output by solid name. Its natural-log convention equals the Engine's
 solid_saturation. The default derivatives="exact" supplies the full Hessian.
 Select derivatives="first_order" for a limited-memory solve. initialize() sets
 the output values and scales. update_scaling() refreshes scales after a state
 change, and audit() reports the density-root and charge checks.
+
+### Solvent and response outputs
+
+Use index None for each scalar. Declare `solvent` by its flowsheet key for
+solvent outputs. The mapped Engine component must be neutral and present at
+positive mole fraction in a liquid. The same key sets the molality basis
+and ionic reference. The aliases `water_activity` and `ln_water_activity`
+require the selected Engine component to be water.
+
+- `osmotic_pressure` (Pa) now requests the exact native result. The state
+  pressure P is on the solution side. The Engine equates the solvent chemical
+  potential to that of pure liquid at P − Π. A branch limit (PressureLimit),
+  no crossing (NoCrossing) or unresolved closure (Unresolved) propagates to
+  the caller. Concentrated brine at 1 bar can have no admitted solution.
+- `osmotic_pressure_constant_volume` (Pa) requests the common-pressure
+  estimate −RT ln(aₛ)/vₛ* with pure liquid molar volume at T, P. Request
+  this name explicitly to reproduce the earlier approximation.
+- `ln_solvent_activity` and `solvent_activity` give the dimensionless natural
+  log activity and activity at T, P. These and the estimate can be evaluated
+  independently of the exact pressure solve.
+
+Either phase can supply `compressibility_factor` (dimensionless),
+`isothermal_compressibility` (1/Pa), `isobaric_expansivity` (1/K),
+`speed_of_sound` (m/s) and `joule_thomson_coefficient` (K/Pa) without a
+solvent declaration. The last two require thermochemistry.
+
+These native selectors require an Engine with the pressure-property row map.
+With the published 0.2.2 wheel, the water aliases and explicitly requested
+constant-volume estimate for water still use the original fugacity and density
+callbacks. Requesting exact pressure, general solvent outputs or response rows
+on that wheel raises NotImplementedError.
 
 ### Aqueous activities
 
