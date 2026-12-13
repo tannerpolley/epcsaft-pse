@@ -466,11 +466,35 @@ class EpcsaftBlockData(ProcessBlockData):
     def initialize(self) -> None:
         self._check_activity_reference()
         self._check_charge()
+        self._refresh_outputs(initialize=True)
+
+    def update_scaling(self) -> None:
+        """Refresh the scales at the current state, preserving caller-supplied factors."""
+        self._check_activity_reference()
+        self._refresh_outputs(initialize=False)
+
+    def _refresh_outputs(self, *, initialize: bool) -> None:
+        refusal = None
         for key, expr in self._expressions.items():
-            amount = expr()
-            if self.outputs[key].is_variable_type():
-                self.outputs[key].set_value(amount)
+            var = self.outputs[key]
+            try:
+                amount = expr()
+            except RuntimeError as error:
+                # Only native property refusals are independent of the other rows.
+                if self._equilibrium is not None or not str(error).startswith("epcsaft_property:"):
+                    raise
+                if refusal is None:
+                    refusal = error
+                if initialize and var.parent_block() is self.generated and not var.fixed:
+                    var.set_value(None)
+                else:
+                    var.stale = True
+                continue
+            if initialize and var.is_variable_type():
+                var.set_value(amount)
             self._scale(key, amount)
+        if refusal is not None:
+            raise refusal
 
     def _scale(self, key: OutputKey, amount: float) -> None:
         var = self.outputs[key]
@@ -489,12 +513,6 @@ class EpcsaftBlockData(ProcessBlockData):
             self._auto_row_scaling[key] = factor
         else:
             self._auto_row_scaling.pop(key, None)
-
-    def update_scaling(self) -> None:
-        """Refresh the scales at the current state, preserving caller-supplied factors."""
-        self._check_activity_reference()
-        for key, expr in self._expressions.items():
-            self._scale(key, value(expr))
 
     def calculate_scaling_factors(self) -> None:
         self.update_scaling()

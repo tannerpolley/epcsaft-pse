@@ -585,9 +585,11 @@ if not hasattr(engine, "OsmoticPressureStatus"):
 
 else:
     @pytest.mark.parametrize("mode", ["exact", "first_order"])
-    def test_ethane_solvent_and_independent_pressure_rows(mode: str) -> None:
+    @pytest.mark.parametrize("refusal_first", [True, False])
+    def test_ethane_solvent_and_independent_pressure_rows(mode: str, refusal_first: bool) -> None:
         names = (EXACT, ESTIMATE, "ln_solvent_activity", "solvent_activity")
-        m = case("N1", "mol/s", {(k, None): None for k in names}, solvent="fs_ethane", derivatives=mode)
+        order = names if refusal_first else names[::-1]
+        m = case("N1", "mol/s", {(k, None): None for k in order}, solvent="fs_ethane", derivatives=mode)
         m.T.set_value(200)
         m.P.set_value(500)
         m.flow["Liq", "fs_ethane"].set_value(1.70)
@@ -603,17 +605,27 @@ else:
         assert got == pytest.approx([exact.value, estimate, math.log(activity), activity], rel=1e-10)
         assert 0 < got[0] < got[1]
         assert u.convert(m.b.outputs[EXACT, None], to_units=u.bar)() == pytest.approx(exact.value / 1e5)
-        m.P.set_value(1)
-        with pytest.raises(RuntimeError, match="NoCrossing"):
-            m.b.initialize()
-        # The independent rows still evaluate at the refused solution pressure.
-        ambient = model.reference(200, 1e5, solvent_fractions=[0, 1])
-        assert p.value(m.b._expressions[ESTIMATE, None]) == pytest.approx(
-            ambient.osmotic_pressure_constant_volume(x=x, solvent="ethane"), rel=1e-10
-        )
-        assert p.value(m.b._expressions["solvent_activity", None]) == pytest.approx(
-            ambient.solvent_activity(x=x).solvent_activity, rel=1e-10
-        )
+        log_key = ("ln_solvent_activity", None)
+        iscale.set_scaling_factor(m.b.outputs[log_key], 3)
+        iscale.set_scaling_factor(m.b.output_constraints[log_key], 4)
+        for pressure, refresh in [(1, m.b.initialize), (2, m.b.update_scaling)]:
+            m.P.set_value(pressure)
+            with pytest.raises(RuntimeError, match="NoCrossing"):
+                refresh()
+            ref = model.reference(200, pressure * 1e5, solvent_fractions=[0, 1])
+            estimate = ref.osmotic_pressure_constant_volume(x=x, solvent="ethane")
+            activity = ref.solvent_activity(x=x).solvent_activity
+            if pressure == 1:
+                initialized = [estimate, math.log(activity), activity]
+            # Scaling alone must leave the last initialized values unchanged.
+            assert [p.value(m.b.outputs[k, None]) for k in names[1:]] == pytest.approx(initialized, rel=1e-10)
+            assert m.b.outputs[EXACT, None].value is None
+            for name, amount in ((ESTIMATE, estimate), ("solvent_activity", activity)):
+                key = (name, None)
+                for obj in (m.b.outputs[key], m.b.output_constraints[key]):
+                    assert iscale.get_scaling_factor(obj) == pytest.approx(1 / amount, rel=1e-10, abs=0)
+            assert iscale.get_scaling_factor(m.b.outputs[log_key]) == 3
+            assert iscale.get_scaling_factor(m.b.output_constraints[log_key]) == 4
         m.flow["Liq", "fs_methane"].set_value(0)
         m.b.initialize()
         assert [p.value(m.b.outputs[k, None]) for k in names] == [0, 0, 0, 1]
@@ -675,17 +687,31 @@ else:
                     assert derivative == pytest.approx(expected.action, rel=1e-10, abs=0)
 
 
-    def test_vapor_mechanical_response_without_calorics() -> None:
-        model = engine.Mixture(mixture(*CASES["N1"][:2]).parameters)
-        m = p.ConcreteModel()
-        m.b = EpcsaftBlock(
-            model=model, phase="vapor", state={"temperature": 250, "pressure": 1e6},
-            composition={"methane": 0.3, "ethane": 0.7}, basis="mol/s",
-            outputs={("speed_of_sound", None): None, ("compressibility_factor", None): None},
-        )
+@pytest.mark.parametrize("refusal_first", [True, False])
+def test_vapor_mechanical_response_without_calorics(refusal_first: bool) -> None:
+    model = engine.Mixture(mixture(*CASES["N1"][:2]).parameters)
+    m = p.ConcreteModel()
+    m.P = p.Var(units=u.Pa)
+    m.specification = p.Var()
+    m.specification.fix(300)
+    if hasattr(engine, "OsmoticPressureStatus"):
+        caloric, mechanical = "speed_of_sound", "compressibility_factor"
+    else:  # Historical wheel exposes only the original rows.
+        caloric, mechanical = "molar_enthalpy", "density"
+    key = (mechanical, None)
+    outputs = {(caloric, None): m.specification, key: None}
+    m.b = EpcsaftBlock(
+        model=model, phase="vapor", state={"temperature": 250, "pressure": m.P},
+        composition={"methane": 0.3, "ethane": 0.7}, basis="mol/s",
+        outputs=outputs if refusal_first else dict(reversed(outputs.items())),
+    )
+    for pressure in (1e6, 5e5):
+        m.P.set_value(pressure)
         with pytest.raises(RuntimeError, match="(?i)missing_?thermochemistry"):
             m.b.initialize()
-        state = model.state(250, P=1e6, x=[0.3, 0.7], phase="vapor", derived_properties=True)
-        assert p.value(m.b._expressions["compressibility_factor", None]) == pytest.approx(
-            state.compressibility_factor, rel=1e-10
-        )
+        state = model.state(250, P=pressure, x=[0.3, 0.7], phase="vapor", derived_properties=True)
+        expected = state.molar_density if mechanical == "density" else state.compressibility_factor
+        assert p.value(m.b.outputs[key]) == pytest.approx(expected, rel=1e-10)
+        for obj in (m.b.outputs[key], m.b.output_constraints[key]):
+            assert iscale.get_scaling_factor(obj) == pytest.approx(1 / expected, rel=1e-10)
+        assert m.specification.fixed and m.specification.value == 300 and m.specification.stale
