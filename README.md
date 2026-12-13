@@ -257,7 +257,7 @@ inventories exceeds 1e-8, the solid is free. Otherwise its flow is fixed at
 exactly 0, the liquid equals the inventories through linear rows and no
 equilibrium call remains in the model. `check_saturation_branch(m)` re-evaluates
 the index after a solve with the same threshold and raises `SaturationBranchError`
-if the solved inlet crossed it. The coupled solver runs it after each solve.
+if the solved inlet crossed it. The coupled solver runs it after optimal termination.
 
 ### System enthalpy (`enthalpy="system"`)
 
@@ -353,6 +353,48 @@ The `prommis` extra installs PrOMMiS. This path uses standard IDAES Ipopt.
 The audit returns the native charge, cold-solve and stability checks per
 element, plus actual and callback mol/s for each balance-determined outlet.
 A disagreement identifies the affected phase and component.
+
+### Isothermal vapor–liquid stages with solid removal
+
+Declare one `Free()` solid in the Engine problem, with a ln K(T) correlation,
+a neutral reference and all nonzero formula species in the liquid support.
+Dissolution coefficients must be finite and nonnegative, with at least one
+positive coefficient. The adapter checks that the formula is charge neutral
+against the model before selecting a branch. Use `energy=False`.
+
+Each `stage.solid_removal` is the rate in mol/s of formula units leaving
+that stage. For a dissolution coefficient νᵢ, the liquid balance
+loses νᵢ times this rate, multiplied by the species molar mass Mᵢ on mass
+ports. The solid contributes only this sink, including for a species shared
+with the vapor. Use the same reaction package with or without the solid.
+Incoming solids, solid holdup, two liquid phases with a solid, pinned amounts,
+multiple solids and solid energy balances are outside this interface.
+
+At attachment the adapter first solves the declared fluid pair without the
+solid. A natural-log saturation index above 1e-8 on the equilibrated liquid
+selects precipitation. Otherwise removal is fixed at exactly zero. A missing
+formula species gives zero activity product and a limiting index of −∞.
+A live feed coordinate at zero still lacks derivatives. Fix structural zeros
+or seed free coordinates with positive flows.
+
+If a fluid disappears in the solid-free calculation, precipitation may still
+retain both fluids. Only this topology event permits trying the free solid
+after a failed fluid calculation. Both routes to precipitation require two
+fluids, a positive solid amount, a liquid index within 1e-8 of zero and
+agreement with the initialized ASL record.
+
+Branches stay fixed. The coupled solver calls `check_solid_branches(m)` after
+optimal termination. With other solvers, call it on the loaded solution or
+inspect `stages.audit()[time, element]["solid"]` for the branch, removal,
+index and replay. An absent branch uses the solved liquid outlet. A present
+branch requires agreement with a fresh free-solid solve at the solved feed.
+On `SaturationBranchError`, rebuild using the solved flows as guesses, including
+interstage flows for countercurrent contact.
+
+The Li₂CO₃ tests at 293.15 K and 500 kPa check the numerical balances outside
+the record's 298.15 K and 100 kPa source conditions. They do not validate
+solubilities. The Engine refuses stability trials with solids, so the result
+applies only to the declared phases and leaves global stability untested.
 
 ### Non-isothermal stages (`energy=True`)
 

@@ -1,6 +1,6 @@
 """Stage blocks: one equilibrium block per (time, element) with its state bindings."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
 from math import isclose
@@ -18,7 +18,7 @@ from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
 from ..block import EpcsaftBlockData
-from ..equilibrium import AMOUNT_RTOL, OutputKey
+from ..equilibrium import AMOUNT_RTOL, EquilibriumRows, OutputKey
 from .energy import (
     close_stage_energy_balances,
     free_stage_temperature,
@@ -27,6 +27,7 @@ from .energy import (
 )
 from .flows import from_molar_amount, stage_flows, to_molar_flow
 from .imposed_rows import Pair
+from .solids import audit_solid, select_solid, verify_anchor
 
 if TYPE_CHECKING:
 
@@ -40,6 +41,12 @@ class _StageEquilibriumData(EpcsaftBlockData):
     CONFIG.declare("conserved_outlets", ConfigValue())
     CONFIG.declare("imposed_mass_outlets", ConfigValue())
     CONFIG.declare("outlet_molar_masses", ConfigValue())
+
+    def _configure_equilibrium(self) -> EquilibriumRows:
+        if self.config.solids:
+            self._check_charge()
+            select_solid(self)
+        return super()._configure_equilibrium()
 
     def build(self) -> None:
         super().build()
@@ -125,6 +132,8 @@ class _StageEquilibriumData(EpcsaftBlockData):
                 check.update(status="failed", message=str(error))
             comparisons[pair] = check
         result["conserved_outlets"] = comparisons
+        if self.config.solids:
+            result["solid"] = audit_solid(self)
         return result
 
 
@@ -166,6 +175,7 @@ def assemble_stages(
     *,
     model: Mixture,
     problem: eq.Problem,
+    solids: Sequence[eq.Solid],
     streams: tuple[str, str],
     canonical_streams: tuple[str, str],
     pressure_owner: str | None,
@@ -265,24 +275,26 @@ def assemble_stages(
             if molar_masses is not None
             else {("phase_comp_amount", pair): var for pair, var in imposed_map.items()} | energy_outputs
         )
-        stage.equilibrium = _StageEquilibrium(
-            mode="equilibrium",
-            model=model,
-            problem=problem,
-            species=names,
-            composition=feed,
-            counter_ion=counter_ion,
-            identity_component=identity_component,
-            state={"temperature": stage_t, "pressure": stage_p},
-            outputs=direct_outputs,
-            imposed_mass_outlets=imposed_map if molar_masses is not None else None,
-            conserved_outlets={
-                (native_phase[s], j): out for (s, j), out in outlets.items() if (s, j) not in imposed
-            },
-            outlet_molar_masses=molar_masses,
-            **options,
-        )
-        stage.equilibrium.initialize()
+        with verify_anchor(stage):
+            stage.equilibrium = _StageEquilibrium(
+                mode="equilibrium",
+                model=model,
+                problem=problem,
+                solids=solids,
+                species=names,
+                composition=feed,
+                counter_ion=counter_ion,
+                identity_component=identity_component,
+                state={"temperature": stage_t, "pressure": stage_p},
+                outputs=direct_outputs,
+                imposed_mass_outlets=imposed_map if molar_masses is not None else None,
+                conserved_outlets={
+                    (native_phase[s], j): out for (s, j), out in outlets.items() if (s, j) not in imposed
+                },
+                outlet_molar_masses=molar_masses,
+                **options,
+            )
+            stage.equilibrium.initialize()
 
     if energy:
         close_stage_energy_balances(
