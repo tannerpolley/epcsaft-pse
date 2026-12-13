@@ -660,6 +660,31 @@ def _assert_no_live_zero_asl_controls(m: Any) -> None:
                     assert float(p.value(arg)) != 0.0, f"Live zero ASL control in {con.name}: {arg}"
 
 
+def _spectator_case() -> tuple[Mixture, eq.Problem, dict[str, float], dict[str, float]]:
+    """Remove R4 and give the new spectator freedom zero-valued test calorics."""
+    model, target = mea_reference()
+    stage_prob = target(R_Q0)
+    rxns_no_r4 = [rx for idx, rx in enumerate(stage_prob.reactions) if idx != 3]
+    tc_base = _subset_thermochemistry(property_asl_record(model), MEA, MEA)
+    assert tc_base is not None
+    zero_iv = IdealInterval(
+        250.0, 500.0, True, True, IdealCorrelation(IdealPolynomial([0.0], 298.15, 0.0, 0.0), tc_base.standard_pressure)
+    )
+    ivs = list(tc_base.component_intervals)
+    ivs[MEA.index(CARBAMATE)] = [zero_iv]
+    ivs[MEA.index(OH)] = [zero_iv]
+    model_4rxn = Mixture(model.parameters, thermochemistry=ThermochemistryRecord(tc_base.standard_pressure, ivs))
+
+    spec_liq = {CO2: 0.300, AMINE: 0.990, WATER: 7.800000000000001, AMINEH: 0.01, CARBAMATE: 0.01}
+    spec_vap = dict(zip(MEA[:3], VAP_CONTROLS, strict=True))
+    prob_4rxn = replace(
+        stage_prob,
+        reactions=rxns_no_r4,
+        feed=eq.Amounts({k: spec_liq.get(k, 0.0) + spec_vap.get(k, 0.0) for k in MEA}),
+    )
+    return model_4rxn, prob_4rxn, spec_liq, spec_vap
+
+
 def test_lean_unloaded_liquid_and_spectator_ion_reactive_vl_stages_match_direct_tp_ph() -> None:
     """Verify fixed unloaded CO2=0 liquid feed and 4-reaction conserved spectator carbamate balanced by AMINEH."""
     model, target = mea_reference()
@@ -779,24 +804,7 @@ def test_lean_unloaded_liquid_and_spectator_ion_reactive_vl_stages_match_direct_
 
     # 2. 4-reaction MEA (R4 omitted) with conserved spectator carbamate balanced by protonated MEA
     # (native H_liq = -2,398,896.516658 J), verified for both OH- and AMINEH+ counter-ion elimination.
-    rxns_no_r4 = [rx for idx, rx in enumerate(stage_prob.reactions) if idx != 3]
-    tc_base = _subset_thermochemistry(property_asl_record(model), MEA, MEA)
-    assert tc_base is not None
-    zero_iv = IdealInterval(
-        250.0, 500.0, True, True, IdealCorrelation(IdealPolynomial([0.0], 298.15, 0.0, 0.0), tc_base.standard_pressure)
-    )
-    ivs = list(tc_base.component_intervals)
-    ivs[MEA.index(CARBAMATE)] = [zero_iv]
-    ivs[MEA.index(OH)] = [zero_iv]
-    model_4rxn = Mixture(model.parameters, thermochemistry=ThermochemistryRecord(tc_base.standard_pressure, ivs))
-
-    spec_liq = {CO2: 0.300, AMINE: 0.990, WATER: 7.800000000000001, AMINEH: 0.01, CARBAMATE: 0.01}
-    spec_vap = dict(zip(MEA[:3], VAP_CONTROLS, strict=True))
-    prob_4rxn = replace(
-        stage_prob,
-        reactions=rxns_no_r4,
-        feed=eq.Amounts({k: spec_liq.get(k, 0.0) + spec_vap.get(k, 0.0) for k in MEA}),
-    )
+    model_4rxn, prob_4rxn, spec_liq, spec_vap = _spectator_case()
     for ci in (OH, AMINEH):
         u_solved = build_and_verify(
             model_4rxn, prob_4rxn, spec_liq, spec_vap, counter_ion=ci, expected_h_liq=-2398896.516658

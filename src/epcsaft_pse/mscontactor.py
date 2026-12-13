@@ -81,6 +81,8 @@ def adapt_mscontactor(
     outlet_closure(stage, t, e) returning two equations. The dynamic flowsheet
     must contain the complete grid before attachment. Discretize BACKWARD afterward.
     initial="state" fixes initial inventories, "steady" fixes their derivatives.
+    Reactive VL stages use conserved amounts and need fixed liquid feeds, a
+    two-phase pressure guess and, for electrolytes, a liquid counter_ion.
 
     Without volume, admits steady-state liquid-liquid or vapor-liquid stages with molar or mass material-flow
     terms. Stream names identify Engine phases unless mapped explicitly by ``engine_phases``;
@@ -113,8 +115,10 @@ def adapt_mscontactor(
     else:
         if not energy:
             raise ValueError("Fixed volume requires energy=True")
-        if reaction_keys is not None or problem.reactions or counter_ion is not None or any(model.parameters.charge_numbers):
-            raise ValueError("Fixed volume requires neutral nonreactive stages without reaction_keys")
+        if reaction_keys is not None:
+            raise ValueError("Fixed volume eliminates reaction extents and does not admit reaction_keys")
+        if not problem.reactions and (counter_ion is not None or any(model.parameters.charge_numbers)):
+            raise ValueError("Nonreactive fixed-volume stages require neutral species and no counter_ion")
     solids = problem.solids
     problem = admit_solid(problem, model=model, energy=energy)
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
@@ -129,13 +133,17 @@ def adapt_mscontactor(
     )
     resolved_masses = resolve_molar_masses(unit, stream_pair, model, names, molar_masses)
     if volume is not None:
+        if problem.reactions and resolved_masses is not None:
+            mscontactor_reactions(
+                problem, model=model, species=names, flow_basis=unit.flow_basis, molar_masses=resolved_masses,
+            )
         with preserve_initialization(unit, enabled=True):
             return attach_dynamics(
                 unit, model=model, problem=problem, streams=canonical_streams,
                 native_phase=native_phase, names=names, phases=phases, molar_masses=resolved_masses,
                 temperature=temperature, pressure=pressure, identity_component=identity_component,
                 volume=volume, initial_holdup=initial_holdup, outlet_closure=outlet_closure,
-                initial=initial, options=options,
+                initial=initial, counter_ion=counter_ion, options=options,
             )
     package, imposed, matrix = stage_reactions(
         unit,

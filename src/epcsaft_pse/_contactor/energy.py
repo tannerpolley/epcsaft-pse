@@ -273,11 +273,11 @@ def _inlet_enthalpy(
     mol_key = ("molar_enthalpy", None)
     h_mol = abs(float(value(block.outputs[mol_key])))
     rt_mol = GAS_CONSTANT_J_PER_MOL_K * float(value(block._state[0]))
-    _transform_enthalpy_row(block, mol_key, 1.0 / max(h_mol, rt_mol))
+    _transform_output_row(block, mol_key, 1.0 / max(h_mol, rt_mol))
     return sum(flows.values()) * block.outputs[mol_key]
 
 
-def _transform_enthalpy_row(block: Any, key: Any, scale: float) -> None:
+def _transform_output_row(block: Any, key: Any, scale: float) -> None:
     row = block.output_constraints[key]
     iscale.set_scaling_factor(block.outputs[key], scale)
     iscale.constraint_scaling_transform(row, scale)
@@ -606,4 +606,4 @@ def close_stage_energy_balances(
         iscale.set_scaling_factor(stage.heat_duty, scale)
         iscale.constraint_scaling_transform(stage.energy_balance, scale)
         iscale.set_scaling_factor(stage.energy_balance, 1.0)
-        _transform_enthalpy_row(stage.equilibrium, ("system_enthalpy", None), scale)
+        _transform_output_row(stage.equilibrium, ("system_enthalpy", None), scale)
