@@ -31,6 +31,7 @@ from ._contactor.imposed_rows import (
     mscontactor_reactions,
     stage_reactions,
 )
+from ._contactor.solids import admit_solid, install_sinks, preserve_initialization
 from ._contactor.stages import ContactorEquilibrium, assemble_stages, require_unstaged
 from ._contactor.streams import (
     admit_phases,
@@ -96,6 +97,8 @@ def adapt_mscontactor(
     unit, stream_pair = admit_unit(unit, aqueous, organic, streams=streams)
     admit_flow_basis(unit, energy=energy)
     require_unstaged(unit)
+    solids = problem.solids
+    problem = admit_solid(problem, energy=energy)
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
     native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
@@ -119,24 +122,28 @@ def adapt_mscontactor(
         molar_masses=resolved_masses,
         reaction_keys=reaction_keys or {},
     )
-    unit.equilibrium_stages = assemble_stages(
-        unit,
-        model=model,
-        problem=problem,
-        streams=stream_pair,
-        canonical_streams=canonical_streams,
-        pressure_owner=pressure_owner,
-        native_phase=native_phase,
-        names=names,
-        phases=phases,
-        molar_masses=resolved_masses,
-        imposed=imposed,
-        temperature=temperature,
-        pressure=pressure,
-        identity_component=identity_component,
-        counter_ion=counter_ion,
-        energy=energy,
-        options=options,
-    )
+    with preserve_initialization(unit, solids):
+        unit.equilibrium_stages = assemble_stages(
+            unit,
+            model=model,
+            problem=problem,
+            solids=solids,
+            streams=stream_pair,
+            canonical_streams=canonical_streams,
+            pressure_owner=pressure_owner,
+            native_phase=native_phase,
+            names=names,
+            phases=phases,
+            molar_masses=resolved_masses,
+            imposed=imposed,
+            temperature=temperature,
+            pressure=pressure,
+            identity_component=identity_component,
+            counter_ion=counter_ion,
+            energy=energy,
+            options=options,
+        )
     _install_reactions(unit, package, phases)
+    if solids:
+        install_sinks(unit, canonical_streams[0], solids[0], names, resolved_masses)
     return ContactorEquilibrium(unit.equilibrium_stages, tuple(imposed), matrix)

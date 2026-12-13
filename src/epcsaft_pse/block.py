@@ -177,7 +177,7 @@ class EpcsaftBlockData(ProcessBlockData):
         self._equilibrium = None
         self._activity_ions: tuple[str, ...] = ()
         if cfg.mode == "equilibrium":
-            self._equilibrium = EquilibriumRows(self, self._composition, self._state)
+            self._equilibrium = self._configure_equilibrium()
             units = EQUILIBRIUM_UNITS
         else:
             self._configure_property()
@@ -215,6 +215,9 @@ class EpcsaftBlockData(ProcessBlockData):
         for var in floor_variables:
             var.setlb(cfg.ion_floor)
             logging.getLogger(__name__).info("Set lower bound on %s to %g", var.name, cfg.ion_floor)
+
+    def _configure_equilibrium(self) -> EquilibriumRows:
+        return EquilibriumRows(self, self._composition, self._state)
 
     def _configure_property(self) -> None:
         cfg = self.config
@@ -407,8 +410,7 @@ class EpcsaftBlockData(ProcessBlockData):
         ln_a = self._ln_activity(index)
         return ln_a if name == "ln_activity" else exp(ln_a)
 
-    def initialize(self) -> None:
-        self._check_activity_reference()
+    def _check_charge(self) -> None:
         comp = self._composition
         if comp.counter_ion is not None:
             eliminated = value(comp.weights[comp.counter_ion])
@@ -420,6 +422,10 @@ class EpcsaftBlockData(ProcessBlockData):
                     f"Charge imbalance for {comp.counter_ion}: {delta:g} exceeds "
                     f"charge_tolerance {self.config.charge_tolerance:g}"
                 )
+
+    def initialize(self) -> None:
+        self._check_activity_reference()
+        self._check_charge()
         for key, expr in self._expressions.items():
             amount = expr()
             if self.outputs[key].is_variable_type():

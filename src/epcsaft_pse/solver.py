@@ -35,8 +35,10 @@ from pyomo.core.expr.visitor import (  # type: ignore[import-untyped]
 from pyomo.opt import SolverResults, TerminationCondition  # type: ignore[import-untyped]
 from pyomo.opt.results.solution import Solution  # type: ignore[import-untyped]
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
+from pyomo.util.subsystems import TemporarySubsystemManager  # type: ignore[import-untyped]
 
 from ._contactor.energy import check_reactive_inlets
+from ._contactor.solids import check_solid_branches
 from .block import EpcsaftBlockData, check_activity_reference
 from .properties import check_enthalpy_consumers, check_saturation_branch
 from .watertap import _require
@@ -322,10 +324,22 @@ def get_coupled_cyipopt_solver(
         check_reactive_inlets(blk)
         result = solve(blk, *args, **kwargs)
         # Read-only: a saturation branch chosen at initialize() must still hold at the solution.
-        check_saturation_branch(blk)
-        for b in blk.block_data_objects(active=True):
-            if isinstance(b, EpcsaftBlockData) and b.config.warm_start:
-                b.last_audit = b.audit()
+        results = result[0] if isinstance(result, tuple) else result
+        if results.solver.termination_condition != TerminationCondition.optimal:
+            return result
+        # With load_solutions=False the ports still hold the starting guess.
+        primals = []
+        if len(results.solution):
+            symbols = blk.solutions.symbol_map[results._smap_id]
+            primals = [(symbols.getObject(k), v["Value"]) for k, v in results.solution[0].variable.items()]
+        with TemporarySubsystemManager(to_reset=[var for var, _ in primals]):
+            for var, val in primals:
+                var.set_value(val, skip_validation=True)
+            check_saturation_branch(blk)
+            check_solid_branches(blk)
+            for b in blk.block_data_objects(active=True):
+                if isinstance(b, EpcsaftBlockData) and b.config.warm_start:
+                    b.last_audit = b.audit()
         return result
 
     solver.solve = checked_solve
