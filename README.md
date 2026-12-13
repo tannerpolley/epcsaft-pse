@@ -14,8 +14,10 @@ other dependencies carry their own licenses; the Engine 0.2.2 used below is
 GPL-3.0-only with the same kind of Ipopt linking permission. [NOTICE](NOTICE)
 states third-party terms.
 
-Install the Engine with Conda and the interface with pip on Linux (`linux-64`)
-or Windows (`win-64`).
+The package supports CPython 3.12–3.14 (`>=3.12,<3.15`) with `epcsaft>=0.2.2,<0.3`,
+`idaes-pse>=2.13,<3` and `pyomo>=6.10.1,<7`. Install the currently published
+Engine 0.2.2 with Conda and the interface with pip on Linux (`linux-64`) or
+Windows (`win-64`):
 
 ```sh
 conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.2
@@ -23,8 +25,9 @@ conda activate epcsaft
 pip install epcsaft-pse==0.3.0
 ```
 
-Development and CI pin the public Engine 0.2.2 release wheel for CPython 3.13 on Linux x86-64
-with glibc 2.39 or newer (`manylinux_2_39`).
+Published Engine 0.2.2 PyPI wheels currently cover CPython 3.12–3.14 on Linux x86-64
+with glibc 2.39 or newer (`manylinux_2_39_x86_64`). Additional wheel and Conda
+platforms enter support only after qualified candidate and release verification.
 
 ## Homogeneous pressure properties
 
@@ -542,11 +545,12 @@ Bash, GitHub CLI, jq, curl, uv and Conda with conda-forge. From the
 repository root, authenticate with `gh auth login`, then run:
 
 ```sh
-scripts/fetch-engine-inputs.sh
+scripts/fetch-engine-inputs.sh --python 3.13
 conda create --yes --override-channels -c conda-forge -n epcsaft-pse-native python=3.13 cyipopt reaktoro
 conda activate epcsaft-pse-native
 uv venv --python "$CONDA_PREFIX/bin/python" --system-site-packages
 uv sync --locked
+uv pip install --python .venv/bin/python --no-deps "$(python3 scripts/engine_pin.py resolve --python 3.13 | jq -er '.wheels[0].wheel_path')"
 export IDAES_DATA="$PWD/build/idaes"
 .venv/bin/idaes get-extensions --distro ubuntu2404
 .venv/bin/ruff check
@@ -554,23 +558,41 @@ export IDAES_DATA="$PWD/build/idaes"
 .venv/bin/pytest --fail-on-skip
 ```
 
-The fetch script checks the downloaded SHA-256 sidecar, computes the wheel's
-checksum, compares GitHub's asset digest, verifies that the annotated `v*`
-release tag in `tannerpolley/epcsaft` points to the pinned commit and checks
-the release manifest against [engine-pin.json](engine-pin.json). It keeps the
-verified wheel under `build/engine-wheels/` because the installed Engine
-hashes its local wheel file to report provenance. The script fetches the
-sodium acetate/water/1-butanol, water/isobutanol, methane/ethane, aqueous electrolyte and halite
-test packets and the S8c Table S1 comparison inputs from the public Engine
-source at the same commit. These files ship separately from the wheel.
+`uv.lock` resolves across CPython 3.12–3.14 without a platform-restricted or
+local-path wheel pin. [engine-pin.json](engine-pin.json) records compatible
+released Engine tags using the Engine's `VERSION/ABI/PLATFORM` wheel manifest
+keys and per-wheel SHA-256 digests, while retaining the `v0.2.2` `cp313` replay
+record for `epcsaft-pse#5` parity checks. `scripts/fetch-engine-inputs.sh`
+selects the host `VERSION/ABI/PLATFORM` wheel (or `--source-only` when Conda
+supplies the Engine, or `--manifest` for a candidate `wheels.json`), verifies
+that the annotated `v*` release tag in `tannerpolley/epcsaft` peels to the
+pinned commit, compares GitHub's asset digest, `.sha256` sidecar, `release.json`
+and wheel archive digest, and keeps the verified wheel under
+`build/engine-wheels/` so `epcsaft.provenance()` hashes its local wheel file.
+The script fetches the sodium acetate/water/1-butanol, water/isobutanol,
+methane/ethane, aqueous electrolyte and halite test packets and the S8c Table S1
+comparison inputs from the public Engine source at the same commit.
 
 Conda supplies the native cyipopt and Reaktoro modules. The virtual environment
 inherits them from its Conda interpreter. The default uv dev group installs
-all three extras for the full test suite. For a PrOMMiS and standard Ipopt
-environment, use `uv sync --locked --no-dev --extra prommis` and install the
-IDAES extensions in that environment. IDAES supplies the Ipopt executable and
-the PyNumero ASL library. The CI `optional-extras` job builds that environment
-and one with no extras, then runs `scripts/check_optional_extras.py`.
+all three extras for the full test suite. For optional-framework environments,
+`watertap`, `prommis` and `reaktoro` remain separately resolvable (for example
+`uv sync --locked --no-dev --extra prommis`). IDAES supplies the Ipopt executable
+and the PyNumero ASL library. The CI `optional-extras` job builds isolated
+`base`, `watertap` and `prommis` environments and runs
+`scripts/check_optional_extras.py`; a base import never qualifies optional
+solvers.
+
+`scripts/check_joint_install.py` verifies built `epcsaft-pse` distributions and
+clean-environment joint installs (`pip check`, installed provenance, native ASL
+`fgh=2` evaluation, and `EpcsaftBlock` initialization and audit). Routine CI
+runs the `0.2.2` wheel floor across CPython 3.12, 3.13 and 3.14 alongside the
+released (`2.13.0`) and pinned (`ebea0f54`) IDAES full-dependency jobs and
+`optional-extras`. When candidate or release Engine artifacts are supplied to
+CI, `candidate-wheels` checks all 15 `epcsaft[idaes]` + `epcsaft-pse` pairs
+(CPython 3.12–3.14 × five wheel platforms) and `candidate-conda` checks all
+four Conda platforms (`linux-64`, `win-64`, `osx-arm64`, `osx-64`) with the
+Conda Engine retained.
 
 The full-dependency job also runs on the pinned phase-routing IDAES
 (`uv pip install --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@ebea0f5442c8339d2732a30cf125d43329e43f08"`).
