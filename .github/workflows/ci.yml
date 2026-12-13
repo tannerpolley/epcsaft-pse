@@ -3,7 +3,46 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
+    inputs:
+      engine_run_id:
+        description: Optional tannerpolley/epcsaft Actions run ID supplying staged release-assets (15 wheels, wheels.json, release.json)
+        type: string
+        default: ""
+      engine_tag:
+        description: Optional tannerpolley/epcsaft release or dry-run tag supplying 15 wheels, wheels.json, and release.json
+        type: string
+        default: ""
+      conda_run_id:
+        description: Optional tannerpolley/epcsaft Actions run ID supplying conda-packages-{linux-64,win-64,osx-arm64,osx-64}
+        type: string
+        default: ""
+      conda_channel:
+        description: Optional Conda channel (e.g. tannerwpolley or conda-forge) supplying qualified epcsaft packages on all four platforms
+        type: string
+        default: ""
+    secrets:
+      ENGINE_CANDIDATE_TOKEN:
+        description: Prefer Actions:read on tannerpolley/epcsaft for run IDs. Draft tags need a push-authorized identity with Contents:write.
+        required: false
   workflow_dispatch:
+    inputs:
+      engine_run_id:
+        description: Optional tannerpolley/epcsaft Actions run ID supplying staged release-assets (15 wheels, wheels.json, release.json)
+        type: string
+        default: ""
+      engine_tag:
+        description: Optional tannerpolley/epcsaft release or dry-run tag supplying 15 wheels, wheels.json, and release.json
+        type: string
+        default: ""
+      conda_run_id:
+        description: Optional tannerpolley/epcsaft Actions run ID supplying conda-packages-{linux-64,win-64,osx-arm64,osx-64}
+        type: string
+        default: ""
+      conda_channel:
+        description: Optional Conda channel (e.g. tannerwpolley or conda-forge) supplying qualified epcsaft packages on all four platforms
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -24,6 +63,7 @@ jobs:
         shell: bash -el {0}
     env:
       UV_NO_CACHE: "true"
+      PYTHONNOUSERSITE: "1"
       IDAES_DATA: ${{ github.workspace }}/build/idaes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +72,7 @@ jobs:
       - name: Fetch verified Engine inputs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/fetch-engine-inputs.sh
+        run: scripts/fetch-engine-inputs.sh --python 3.13
       - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           miniforge-version: latest
@@ -50,6 +90,8 @@ jobs:
           conda install --yes --override-channels -c conda-forge cyipopt reaktoro
           uv venv --python "$CONDA_PREFIX/bin/python" --system-site-packages
           uv sync --locked
+          wheel_path=$(python3 scripts/engine_pin.py resolve --python 3.13 | jq -er '.wheels[0].wheel_path')
+          uv pip install --python .venv/bin/python --no-deps "$wheel_path"
           .venv/bin/idaes get-extensions
           .venv/bin/python -c 'import cyipopt, reaktoro; from reaktoro_pse.reaktoro_block import ReaktoroBlock'
       - name: Install the pinned phase-routing IDAES
@@ -63,35 +105,292 @@ jobs:
       - name: Check and test
         run: |
           .venv/bin/ruff check
-          .venv/bin/mypy src tests
+          .venv/bin/mypy src tests scripts/engine_pin.py scripts/check_joint_install.py scripts/check_optional_extras.py
           .venv/bin/pytest --fail-on-skip
 
   optional-extras:
     runs-on: ubuntu-24.04
     env:
       UV_NO_CACHE: "true"
+      PYTHONNOUSERSITE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch verified Engine inputs
+      - name: Fetch verified Engine source inputs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/fetch-engine-inputs.sh
+        run: scripts/fetch-engine-inputs.sh --source-only
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           enable-cache: false
-      - name: Base install imports without WaterTAP or PrOMMiS
+      - name: Base install imports without WaterTAP, PrOMMiS, or Reaktoro-PSE
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/base
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends liblapack3
           uv sync --locked --no-dev --python 3.13
           "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py base
+      - name: The watertap extra resolves independently
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/watertap
+        run: |
+          uv sync --locked --no-dev --extra watertap --python 3.13
+          "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py watertap
+      - name: The reaktoro extra resolves independently
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/reaktoro
+        run: |
+          uv sync --locked --no-dev --extra reaktoro --python 3.13
+          "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py reaktoro
       - name: The prommis extra alone builds the ion-exchange adapter
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/prommis
         run: |
           uv sync --locked --no-dev --extra prommis --python 3.13
           "$UV_PROJECT_ENVIRONMENT/bin/python" scripts/check_optional_extras.py prommis
+
+  floor-022-wheels:
+    # Routine check of the published Engine 0.2.2 floor across CPython 3.12, 3.13, and 3.14 on Linux x86-64.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    name: floor-0.2.2 (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    env:
+      UV_NO_CACHE: "true"
+      PYTHONNOUSERSITE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Build and verify epcsaft-pse distributions
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends liblapack3
+          uv build --out-dir dist
+          uvx twine check --strict dist/*
+          python3 scripts/check_joint_install.py check-distributions dist
+      - name: Fetch verified Engine 0.2.2 floor wheel and check joint install
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/fetch-engine-inputs.sh --release floor --python "${{ matrix.python }}"
+          unset GH_TOKEN
+          pse_wheel=(dist/epcsaft_pse-*.whl)
+          python3 scripts/check_joint_install.py install-and-verify-wheel \
+            --python "${{ matrix.python }}" \
+            --release floor \
+            --require-sidecar \
+            --allow-pre542-floor \
+            --pse-wheel "${pse_wheel[0]}"
+
+  candidate-wheels:
+    # Joint installation across all 15 public wheel pairs (3 CPython ABIs x 5 platforms) when D6 candidate or release artifacts are supplied.
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') &&
+      ((inputs.engine_run_id || '') != '' || (inputs.engine_tag || '') != '')
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - manylinux_2_28_x86_64
+          - manylinux_2_28_aarch64
+          - win_amd64
+          - macosx_arm64
+          - macosx_x86_64
+        python: ["3.12", "3.13", "3.14"]
+    name: joint-wheel (${{ matrix.platform }}, Python ${{ matrix.python }})
+    runs-on: ${{ fromJSON('{"manylinux_2_28_x86_64":"ubuntu-24.04","manylinux_2_28_aarch64":"ubuntu-24.04-arm","win_amd64":"windows-2022","macosx_arm64":"macos-15","macosx_x86_64":"macos-15-intel"}')[matrix.platform] }}
+    env:
+      UV_NO_CACHE: "true"
+      PYTHONNOUSERSITE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Build epcsaft-pse distributions
+        shell: bash
+        run: |
+          uv build --out-dir dist
+          uv run --no-project --python "${{ matrix.python }}" python scripts/check_joint_install.py check-distributions dist
+      - name: Download and verify candidate Engine release assets
+        shell: bash
+        env:
+          CANDIDATE_TOKEN: ${{ secrets.ENGINE_CANDIDATE_TOKEN }}
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+          ENGINE_RUN_ID: ${{ inputs.engine_run_id }}
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          TARGET_PYTHON: ${{ matrix.python }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ENGINE_RUN_ID" && -n "$ENGINE_TAG" ]]; then
+            echo "::error::Specify either engine_run_id or engine_tag, not both" >&2
+            exit 2
+          fi
+          mkdir -p candidate
+          verify_extra=()
+          if [[ -n "$ENGINE_RUN_ID" ]]; then
+            if [[ -z "$CANDIDATE_TOKEN" ]]; then
+              echo "::error::engine_run_id requires secret ENGINE_CANDIDATE_TOKEN with read-only Actions access to tannerpolley/epcsaft" >&2
+              exit 1
+            fi
+            export GH_TOKEN="$CANDIDATE_TOKEN"
+            unset CANDIDATE_TOKEN DEFAULT_GH_TOKEN
+            gh run download "$ENGINE_RUN_ID" --repo tannerpolley/epcsaft --name release-assets --dir candidate
+          else
+            if [[ "$ENGINE_TAG" == v* ]]; then
+              export GH_TOKEN="$DEFAULT_GH_TOKEN"
+            elif [[ "$ENGINE_TAG" == dry-run-v* && -n "$CANDIDATE_TOKEN" ]]; then
+              export GH_TOKEN="$CANDIDATE_TOKEN"
+            else
+              echo "::error::Use a published v* tag or engine_run_id with Actions:read. A dry-run-v* draft needs ENGINE_CANDIDATE_TOKEN with push access (Contents:write) to tannerpolley/epcsaft" >&2
+              exit 1
+            fi
+            unset CANDIDATE_TOKEN DEFAULT_GH_TOKEN
+            gh release view "$ENGINE_TAG" --repo tannerpolley/epcsaft \
+              --json tagName,isDraft,targetCommitish,assets > candidate-github-release.json
+            gh release download "$ENGINE_TAG" --repo tannerpolley/epcsaft --dir candidate \
+              --pattern 'wheels.json' --pattern 'release.json'
+            target_wheel=$(
+              GH_TOKEN="" uv run --no-project --python "$TARGET_PYTHON" python scripts/engine_pin.py \
+                resolve --manifest candidate/wheels.json --python "$TARGET_PYTHON" --platform "$TARGET_PLATFORM" |
+                GH_TOKEN="" uv run --no-project --python "$TARGET_PYTHON" python -c \
+                  'import json, sys; sys.stdout.write(json.load(sys.stdin)["wheels"][0]["wheel"])'
+            )
+            gh release download "$ENGINE_TAG" --repo tannerpolley/epcsaft --dir candidate \
+              --pattern "$target_wheel" --pattern "$target_wheel.sha256"
+            verify_extra+=(--expected-tag "$ENGINE_TAG" --github-release candidate-github-release.json)
+            if [[ "$ENGINE_TAG" == v* ]]; then
+              peeled=$(gh api "repos/tannerpolley/epcsaft/commits/refs/tags/$ENGINE_TAG" --jq .sha)
+              verify_extra+=(--peeled-commit "$peeled")
+            fi
+          fi
+          unset GH_TOKEN
+          uv run --no-project --python "$TARGET_PYTHON" python scripts/engine_pin.py \
+            verify-manifest --manifest candidate/wheels.json --release-json candidate/release.json \
+            --assets-dir candidate --complete "${verify_extra[@]}"
+      - name: Install Engine[idaes] and built epcsaft-pse in a clean environment and verify
+        shell: bash
+        env:
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          TARGET_PYTHON: ${{ matrix.python }}
+        run: |
+          set -euo pipefail
+          pse_wheel=(dist/epcsaft_pse-*.whl)
+          tag_args=()
+          [[ -n "$ENGINE_TAG" ]] && tag_args+=(--expected-tag "$ENGINE_TAG")
+          uv run --no-project --python "$TARGET_PYTHON" python scripts/check_joint_install.py \
+            install-and-verify-wheel \
+            --python "$TARGET_PYTHON" \
+            --manifest candidate/wheels.json \
+            --release-json candidate/release.json \
+            --wheels-dir candidate \
+            --platform "$TARGET_PLATFORM" \
+            --pse-wheel "${pse_wheel[0]}" \
+            --require-sidecar \
+            --require-engine-idaes-extra \
+            "${tag_args[@]}"
+
+  candidate-conda:
+    # Joint installation across all four Conda platforms with the Conda Engine retained when Conda artifacts or a channel are supplied.
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') &&
+      ((inputs.conda_run_id || '') != '' || (inputs.conda_channel || '') != '')
+    strategy:
+      fail-fast: false
+      matrix:
+        conda_platform: [linux-64, win-64, osx-arm64, osx-64]
+        python: ["3.12", "3.13", "3.14"]
+    name: joint-conda (${{ matrix.conda_platform }}, Python ${{ matrix.python }})
+    runs-on: ${{ fromJSON('{"linux-64":"ubuntu-24.04","win-64":"windows-2022","osx-arm64":"macos-15","osx-64":"macos-15-intel"}')[matrix.conda_platform] }}
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      UV_NO_CACHE: "true"
+      PYTHONNOUSERSITE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
+        with:
+          miniforge-version: latest
+          activate-environment: epcsaft-conda-joint
+          python-version: ${{ matrix.python }}
+          channels: conda-forge
+          channel-priority: strict
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          enable-cache: false
+      - name: Download and verify candidate Conda packages
+        env:
+          CANDIDATE_TOKEN: ${{ secrets.ENGINE_CANDIDATE_TOKEN }}
+          CONDA_RUN_ID: ${{ inputs.conda_run_id }}
+          CONDA_CHANNEL: ${{ inputs.conda_channel }}
+          TARGET_PLATFORM: ${{ matrix.conda_platform }}
+          TARGET_PYTHON: ${{ matrix.python }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$CONDA_RUN_ID" && -n "$CONDA_CHANNEL" ]]; then
+            echo "::error::Specify either conda_run_id or conda_channel, not both" >&2
+            exit 2
+          fi
+          if [[ -n "$CONDA_RUN_ID" ]]; then
+            if [[ -z "$CANDIDATE_TOKEN" ]]; then
+              echo "::error::conda_run_id requires secret ENGINE_CANDIDATE_TOKEN with read-only Actions access to tannerpolley/epcsaft" >&2
+              exit 1
+            fi
+            export GH_TOKEN="$CANDIDATE_TOKEN"
+            unset CANDIDATE_TOKEN
+            mkdir -p "local-channel/$TARGET_PLATFORM"
+            gh run download "$CONDA_RUN_ID" --repo tannerpolley/epcsaft \
+              --name "conda-packages-$TARGET_PLATFORM" --dir "local-channel/$TARGET_PLATFORM"
+            unset GH_TOKEN
+            expected_sha=$(
+              python scripts/engine_pin.py verify-conda "local-channel/$TARGET_PLATFORM" \
+                --platform "$TARGET_PLATFORM" --python "$TARGET_PYTHON" |
+                python -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["sha256"])'
+            )
+            echo "EXPECTED_CONDA_SHA=$expected_sha" >> "$GITHUB_ENV"
+          fi
+      - name: Build epcsaft-pse wheel and install with Conda Engine retained
+        env:
+          CONDA_RUN_ID: ${{ inputs.conda_run_id }}
+          CONDA_CHANNEL: ${{ inputs.conda_channel }}
+          TARGET_PLATFORM: ${{ matrix.conda_platform }}
+          TARGET_PYTHON: ${{ matrix.python }}
+        run: |
+          set -euo pipefail
+          uv build --out-dir dist
+          python scripts/check_joint_install.py check-distributions dist
+          if [[ -n "$CONDA_RUN_ID" ]]; then
+            conda create --yes --override-channels -c conda-forge -n conda-index-tool python=3.12 conda-index
+            conda run -n conda-index-tool python -m conda_index local-channel
+            channel_uri=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path("local-channel").resolve().as_uri())')
+            conda install -n epcsaft-conda-joint --yes --override-channels -c "$channel_uri" -c conda-forge \
+              "python=${TARGET_PYTHON}.*" "epcsaft>=0.2.2,<0.3" pip
+          else
+            conda install -n epcsaft-conda-joint --yes --override-channels -c "$CONDA_CHANNEL" -c conda-forge \
+              "python=${TARGET_PYTHON}.*" "epcsaft>=0.2.2,<0.3" pip
+          fi
+          pse_wheel=(dist/epcsaft_pse-*.whl)
+          python -m pip install "${pse_wheel[0]}"
+          verify_args=(scripts/check_joint_install.py verify-env --mode conda --conda-platform "$TARGET_PLATFORM")
+          [[ -n "${EXPECTED_CONDA_SHA:-}" ]] && verify_args+=(--sha256 "$EXPECTED_CONDA_SHA")
+          python "${verify_args[@]}"

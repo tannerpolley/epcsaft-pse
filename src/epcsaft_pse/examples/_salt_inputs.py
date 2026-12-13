@@ -18,9 +18,14 @@ NACL = (WATER, NA, CL)
 @cache
 def _local_wheel_dir() -> Path | None:
     # A local wheel pin reports its path; scripts/fetch-engine-inputs.sh puts
-    # the pinned commit's source files beside it. Other installs report a string.
+    # the pinned commit's source files beside it. Bare wheel directories without
+    # fetched source inputs fall back to installed packets or EPCSAFT_SOURCE_DIR.
     wheel = engine.provenance()[0]
-    return wheel.parent if isinstance(wheel, Path) else None
+    if isinstance(wheel, Path):
+        parent = wheel.parent
+        if (parent / "data" / "packets").is_dir() or (parent / "engine").is_dir():
+            return parent
+    return None
 
 
 def engine_source_root() -> Path:

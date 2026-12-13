@@ -861,18 +861,8 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
     with pytest.raises(ValueError, match="not in any declared phase support"):
         mscontactor_reactions(bad_rxn_prob)
 
-    # 7. Mass-inconsistent reaction molar masses and molar package passed to mass MSContactor.
+    # 7. Molar reaction package passed to a mass-flow MSContactor is rejected before stage assembly.
     rxn_case = reacting()
-    bad_masses = dict(zip(D1, rxn_case.model.parameters.molar_masses, strict=True))
-    bad_masses["hydrogen-cation"] = 0.010  # breaks H2O <-> H+ + OH- mass balance
-    with pytest.raises(ValueError, match="does not conserve mass"):
-        mscontactor_reactions(
-            rxn_case.problem,
-            model=rxn_case.model,
-            flow_basis=MaterialFlowBasis.mass,
-            molar_masses=bad_masses,
-        )
-
     m_mismatch = p.ConcreteModel()
     m_mismatch.fs = FlowsheetBlock(dynamic=False)
     m_mismatch.fs.ap = FluidStreamParameters(phase="Aq", flow_basis=MaterialFlowBasis.mass, components=D1)
@@ -939,3 +929,349 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
             identity_component=D1[0],
             energy=True,
         )
+
+
+def test_reactive_mass_consistency_refusal_and_consistent_mass_closure() -> None:
+    """Reject sub-1e-4 reactive mass-table mismatches before building; close mass to 1e-12 with consistent masses."""
+    rxn_case = reacting()
+    d1_mw = dict(zip(D1, rxn_case.model.parameters.molar_masses, strict=True))
+
+    def make_d1_mass_unit(mw_data: dict[str, float] | None = None) -> Any:
+        m = p.ConcreteModel()
+        m.fs = FlowsheetBlock(dynamic=False)
+        m.fs.ap = FluidStreamParameters(phase="Aq", flow_basis=MaterialFlowBasis.mass, components=D1, mw_data=mw_data)
+        m.fs.op = FluidStreamParameters(phase="Org", flow_basis=MaterialFlowBasis.mass, components=D1, mw_data=mw_data)
+        m.fs.unit = MSContactor(
+            number_of_finite_elements=1,
+            streams={
+                AQ: {"property_package": m.fs.ap, "has_energy_balance": False, "has_pressure_balance": True},
+                ORG: {
+                    "property_package": m.fs.op,
+                    "has_energy_balance": False,
+                    "has_pressure_balance": False,
+                    "flow_direction": FlowDirection.backward,
+                },
+            },
+        )
+        return m.fs.unit
+
+    # Sub-1e-4 D1 acetic-acid perturbation (+9e-5 relative, |ΔM|/turnover ≈ 9e-5) and near-threshold (+2e-12 relative)
+    # both fail before building equilibrium stages or reaction extents.
+    for rel_shift in (9e-5, 2e-12):
+        perturbed = dict(d1_mw)
+        perturbed["acetic-acid"] = d1_mw["acetic-acid"] * (1.0 + rel_shift)
+        with pytest.raises(ValueError, match="does not conserve mass"):
+            mscontactor_reactions(
+                rxn_case.problem,
+                model=rxn_case.model,
+                flow_basis=MaterialFlowBasis.mass,
+                molar_masses=perturbed,
+            )
+        unit_pert = make_d1_mass_unit(mw_data=perturbed)
+        with pytest.raises(ValueError, match="does not conserve mass"):
+            adapt_mscontactor(
+                unit_pert,
+                model=rxn_case.model,
+                problem=rxn_case.problem,
+                temperature=T,
+                counter_ion=D1[3],
+                identity_component=D1[0],
+            )
+        assert not hasattr(unit_pert, "equilibrium_stages")
+        assert not hasattr(unit_pert, "heterogeneous_reaction_extent")
+
+    # Rounded vendored MEA packet masses (|ΔM|/turnover = 1.24e-5..6.59e-5) are rejected on mass basis unless
+    # the caller supplies mass-consistent species molar masses.
+    mea_model, mea_target = mea_reference()
+    mea_prob = mea_target(R_Q0)
+    with pytest.raises(ValueError, match="does not conserve mass"):
+        mscontactor_reactions(mea_prob, model=mea_model, flow_basis=MaterialFlowBasis.mass)
+
+    def make_mea_mass_model() -> Any:
+        m = p.ConcreteModel()
+        m.fs = FlowsheetBlock(dynamic=False)
+        m.fs.lp = FluidStreamParameters(
+            phase="Liq", phase_kind="liquid", flow_basis=MaterialFlowBasis.mass, components=MEA
+        )
+        m.fs.vp = FluidStreamParameters(
+            phase="Vap", phase_kind="vapor", flow_basis=MaterialFlowBasis.mass, components=MEA[:3]
+        )
+        m.fs.unit = MSContactor(
+            number_of_finite_elements=1,
+            streams={
+                "liquid": {
+                    "property_package": m.fs.lp,
+                    "has_energy_balance": False,
+                    "has_pressure_balance": True,
+                    "flow_direction": FlowDirection.forward,
+                },
+                "vapor": {
+                    "property_package": m.fs.vp,
+                    "has_energy_balance": False,
+                    "has_pressure_balance": False,
+                    "flow_direction": FlowDirection.backward,
+                },
+            },
+        )
+        return m
+
+    m_rounded = make_mea_mass_model()
+    with pytest.raises(ValueError, match="does not conserve mass"):
+        adapt_mscontactor(
+            m_rounded.fs.unit,
+            model=mea_model,
+            problem=mea_prob,
+            temperature=R_Q0[0],
+            counter_ion=OH,
+            identity_component=AMINE,
+            minimum_gap=0.01,
+            engine_phases={"liquid": "L", "vapor": "V"},
+        )
+    assert not hasattr(m_rounded.fs.unit, "equilibrium_stages")
+    assert not hasattr(m_rounded.fs.unit, "heterogeneous_reaction_extent")
+
+    # Positive closure evidence: supplying atomic-weight-consistent molar_masses (preserving water = 0.01801528 kg/mol)
+    # closes total mass and conserved inventories to 1e-12 with native equilibrium parity.
+    mh, mc, mn, mo = 0.00100794, 0.0120107, 0.0140067, 0.0159994
+    consistent_mea_mw = {
+        "carbon-dioxide": mc + 2 * mo,
+        "monoethanolamine": 2 * mc + 7 * mh + mn + mo,
+        "water": 2 * mh + mo,
+        "protonated-monoethanolamine": 2 * mc + 8 * mh + mn + mo,
+        "carbamate-anion": 3 * mc + 6 * mh + mn + 3 * mo,
+        "bicarbonate-anion": mh + mc + 3 * mo,
+        "carbonate-anion": mc + 3 * mo,
+        "hydronium-cation": 3 * mh + mo,
+        "hydroxide-anion": mh + mo,
+    }
+    direct = eq.solve_equilibrium(mea_model, mea_prob)
+    assert direct.success and direct.phase_count == 2
+
+    m_consistent = make_mea_mass_model()
+    unit_ok = m_consistent.fs.unit
+    liq_feed = {"carbon-dioxide": 0.258, "monoethanolamine": 0.995, "water": 7.429776437398854}
+    vap_feed = {"carbon-dioxide": 0.100, "monoethanolamine": 0.005, "water": 0.500}
+    for s, feed_dict, p_idx in (("liquid", liq_feed, 0), ("vapor", vap_feed, 1)):
+        inlet = getattr(unit_ok, s + "_inlet_state")[0]
+        inlet.temperature.fix(R_Q0[0])
+        inlet.pressure.fix(R_Q0[1])
+        out = getattr(unit_ok, s)[0, 1]
+        x = direct.phase_mole_fractions(p_idx)
+        for j in getattr(unit_ok, s).component_list:
+            inlet.flow[j].fix(feed_dict.get(j, 0.0) * consistent_mea_mw[j])
+            out.flow[j].set_value(direct.amounts[p_idx] * x[MEA.index(j)] * consistent_mea_mw[j])
+
+    adapter = adapt_mscontactor(
+        unit_ok,
+        model=mea_model,
+        problem=mea_prob,
+        temperature=R_Q0[0],
+        counter_ion=OH,
+        identity_component=AMINE,
+        minimum_gap=0.01,
+        engine_phases={"liquid": "L", "vapor": "V"},
+        molar_masses=consistent_mea_mw,
+    )
+    _solve_coupled(m_consistent)
+    _assert_square_full_rank(m_consistent)
+    audit = adapter.audit()[0, 1]
+    assert audit["cold"]["status"] == "same" and audit["charge"]["status"] == "passed"
+    assert all(c["status"] == "same" for c in audit["conserved_outlets"].values())
+
+    m_in = fsum(
+        float(p.value(getattr(unit_ok, s + "_inlet_state")[0].flow[j]))
+        for s in ("liquid", "vapor")
+        for j in getattr(unit_ok, s).component_list
+    )
+    m_out = fsum(
+        float(p.value(getattr(unit_ok, s)[0, 1].flow[j]))
+        for s in ("liquid", "vapor")
+        for j in getattr(unit_ok, s).component_list
+    )
+    assert abs(m_out - m_in) <= 1e-12 * m_in
+
+    total_in_mol = fsum(liq_feed.values()) + fsum(vap_feed.values())
+    for p_idx, s in ((0, "liquid"), (1, "vapor")):
+        st = getattr(unit_ok, s)[0, 1]
+        x = direct.phase_mole_fractions(p_idx)
+        for j in st.component_list:
+            got_mol = float(p.value(st.flow[j])) / consistent_mea_mw[j]
+            _assert_amount_parity(got_mol, direct.amounts[p_idx] * x[MEA.index(j)], total_in_mol)
+    for inv in MEA_INVENTORIES.values():
+        inc = fsum(coef * (liq_feed.get(j, 0.0) + vap_feed.get(j, 0.0)) for j, coef in inv.items())
+        out_inv = fsum(
+            coef * float(p.value(getattr(unit_ok, s)[0, 1].flow[j])) / consistent_mea_mw[j]
+            for s in ("liquid", "vapor")
+            for j, coef in inv.items()
+            if j in getattr(unit_ok, s).component_list
+        )
+        assert abs(out_inv - inc) <= 1e-12 * inc
+
+
+def test_explicit_reaction_key_pair_ownership_and_refusals() -> None:
+    """Honor explicit (stream, species) reaction_keys by shifting shared-species transfer to the other port."""
+    case = reacting()
+    mw = dict(zip(D1, case.model.parameters.molar_masses, strict=True))
+    explicit_keys: dict[str | int, str | tuple[str, str]] = {
+        "HAc": ("organic", "hydrogen-cation"),
+        "H2O": ("aqueous", "hydroxide-anion"),
+    }
+
+    def build_d1_cascade(elements: int, basis: Any) -> Any:
+        m = p.ConcreteModel()
+        m.fs = FlowsheetBlock(dynamic=False)
+        m.fs.ap = FluidStreamParameters(phase="Aq", flow_basis=basis, components=D1)
+        m.fs.op = FluidStreamParameters(phase="Org", flow_basis=basis, components=D1)
+        m.fs.unit = unit = MSContactor(
+            number_of_finite_elements=elements,
+            streams={
+                AQ: {
+                    "property_package": m.fs.ap,
+                    "has_energy_balance": False,
+                    "has_pressure_balance": True,
+                    "flow_direction": FlowDirection.forward,
+                },
+                ORG: {
+                    "property_package": m.fs.op,
+                    "has_energy_balance": False,
+                    "has_pressure_balance": False,
+                    "flow_direction": FlowDirection.backward,
+                },
+            },
+        )
+        for s, is_aq in ((AQ, True), (ORG, False)):
+            inlet = getattr(unit, s + "_inlet_state")[0]
+            inlet.temperature.fix(T)
+            inlet.pressure.fix(1e5)
+            for j, amount in case.feed.items():
+                frac = AQUEOUS_INLET_SHARE[j]
+                n_rate = amount * (frac if is_aq else 1.0 - frac)
+                val = n_rate if basis == MaterialFlowBasis.molar else n_rate * mw[j]
+                inlet.flow[j].fix(val)
+                for st in getattr(unit, s).values():
+                    st.flow[j].set_value(val)
+        return m
+
+    expected_transfers = tuple(
+        (AQ if j == "hydrogen-cation" else ORG, j) for j in D1
+    )
+    expected_imposed = expected_transfers + (("organic", "hydrogen-cation"), ("aqueous", "hydroxide-anion"))
+    projections: dict[str, dict[tuple[int, str, str], float]] = {}
+
+    for basis_name, basis in (("molar", MaterialFlowBasis.molar), ("mass", MaterialFlowBasis.mass)):
+        m = build_d1_cascade(2, basis)
+        unit = m.fs.unit
+        adapter = adapt_mscontactor(
+            unit,
+            model=case.model,
+            problem=case.problem,
+            temperature=T,
+            counter_ion=D1[3],
+            identity_component=D1[0],
+            minimum_gap=0.1,
+            reaction_keys=explicit_keys,
+        )
+        assert adapter.imposed == expected_imposed
+        assert np.linalg.matrix_rank(adapter.stoichiometric_submatrix) == 9
+
+        _solve_coupled(m)
+        _assert_square_full_rank(m)
+        for st_audit in adapter.audit().values():
+            assert st_audit["cold"]["status"] == "same" and st_audit["charge"]["status"] == "passed"
+            assert st_audit["stability"]["status"] == "none found (not a certificate)"
+            assert len(st_audit["conserved_outlets"]) == 5
+            assert all(c["status"] == "same" for c in st_audit["conserved_outlets"].values())
+
+        inlets = (unit.aqueous_inlet_state[0], unit.organic_inlet_state[0])
+        outlets = (unit.aqueous[0, 2], unit.organic[0, 1])
+        for inv_row in SX_INVENTORIES.values():
+            inc = [coef * _mol_flow(st, j, basis, mw) for st in inlets for j, coef in inv_row.items()]
+            out = [coef * _mol_flow(st, j, basis, mw) for st in outlets for j, coef in inv_row.items()]
+            res = abs(fsum([*inc, *(-v for v in out)]))
+            scale = abs(fsum(inc)) or fsum(map(abs, inc + out))
+            assert res <= 1e-12 * scale
+
+        m_in = fsum(_mass_flow(st, j, basis, mw) for st in inlets for j in D1)
+        m_out = fsum(_mass_flow(st, j, basis, mw) for st in outlets for j in D1)
+        assert abs(m_out - m_in) <= 1e-12 * m_in
+
+        z = case.model.parameters.charge_numbers
+        for s in (AQ, ORG):
+            for st in getattr(unit, s).values():
+                flows = [_mol_flow(st, j, basis, mw) for j in D1]
+                q_net = abs(fsum(zi * ni for zi, ni in zip(z, flows, strict=True)))
+                q_abs = fsum(abs(zi) * ni for zi, ni in zip(z, flows, strict=True))
+                assert q_net <= 1e-12 * q_abs
+
+        total_in_mol = fsum(_mol_flow(st, j, basis, mw) for st in inlets for j in D1)
+        proj: dict[tuple[int, str, str], float] = {}
+        for e in (1, 2):
+            aq_in = inlets[0] if e == 1 else unit.aqueous[0, 1]
+            org_in = inlets[1] if e == 2 else unit.organic[0, 2]
+            stage_feed = {j: _mol_flow(aq_in, j, basis, mw) + _mol_flow(org_in, j, basis, mw) for j in D1}
+            direct = eq.solve_equilibrium(case.model, replace(case.problem, feed=eq.Amounts(stage_feed)))
+            assert direct.success and direct.phase_count == 2
+            for p_idx, s_name in ((0, AQ), (1, ORG)):
+                st_out = getattr(unit, s_name)[0, e]
+                x = direct.phase_mole_fractions(p_idx)
+                for k_idx, j in enumerate(D1):
+                    got = _mol_flow(st_out, j, basis, mw)
+                    _assert_amount_parity(got, direct.amounts[p_idx] * x[k_idx], total_in_mol)
+                    proj[e, s_name, j] = got
+        projections[basis_name] = proj
+
+    for key, n_ref in projections["molar"].items():
+        _assert_amount_parity(projections["mass"][key], n_ref, 1.0)
+
+    # Partial explicit secondary key leaves remaining reaction to automatic selection without touching used ports.
+    m_partial = build_d1_cascade(1, MaterialFlowBasis.molar)
+    partial_adapter = adapt_mscontactor(
+        m_partial.fs.unit,
+        model=case.model,
+        problem=case.problem,
+        temperature=T,
+        counter_ion=D1[3],
+        identity_component=D1[0],
+        minimum_gap=0.1,
+        reaction_keys={"HAc": ("organic", "hydrogen-cation")},
+    )
+    assert partial_adapter.imposed == expected_imposed
+    assert np.linalg.matrix_rank(partial_adapter.stoichiometric_submatrix) == 9
+
+    # True duplicate, shared-species port conflicts, singular spectators, and non-participating keys still fail.
+    bad_cases: tuple[tuple[dict[str | int, str | tuple[str, str]], str], ...] = (
+        (
+            {"HAc": ("organic", "hydrogen-cation"), "H2O": ("organic", "hydrogen-cation")},
+            "Repeated reaction key",
+        ),
+        (
+            {"HAc": ("organic", "hydrogen-cation"), "H2O": ("aqueous", "hydrogen-cation")},
+            "Conflicting reaction keys on shared species 'hydrogen-cation'",
+        ),
+        (
+            {"HAc": ("organic", "hydrogen-cation"), "H2O": "hydrogen-cation"},
+            "Conflicting reaction keys on shared species 'hydrogen-cation'",
+        ),
+        (
+            {"HAc": ("organic", "sodium-cation"), "H2O": ("aqueous", "hydroxide-anion")},
+            "Singular imposed stoichiometric submatrix",
+        ),
+        (
+            {"HAc": ("organic", "water"), "H2O": ("aqueous", "hydrogen-cation")},
+            "Reaction key water does not participate in HAc",
+        ),
+    )
+    for bad_keys, pattern in bad_cases:
+        m_bad = build_d1_cascade(1, MaterialFlowBasis.molar)
+        with pytest.raises(ValueError, match=pattern):
+            adapt_mscontactor(
+                m_bad.fs.unit,
+                model=case.model,
+                problem=case.problem,
+                temperature=T,
+                counter_ion=D1[3],
+                identity_component=D1[0],
+                minimum_gap=0.1,
+                reaction_keys=bad_keys,
+            )
+        assert not hasattr(m_bad.fs.unit, "equilibrium_stages")

@@ -14,17 +14,20 @@ other dependencies carry their own licenses; the Engine 0.2.2 used below is
 GPL-3.0-only with the same kind of Ipopt linking permission. [NOTICE](NOTICE)
 states third-party terms.
 
-Install the Engine with Conda and the interface with pip on Linux (`linux-64`)
-or Windows (`win-64`).
+The package supports CPython 3.12–3.14 (`>=3.12,<3.15`) with `epcsaft>=0.2.2,<0.3`,
+`idaes-pse>=2.13,<3` and `pyomo>=6.10.1,<7`. Install the currently published
+Engine 0.2.2 with Conda and the interface with pip on Linux (`linux-64`) or
+Windows (`win-64`):
 
 ```sh
-conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.2
+conda create -n epcsaft -c tannerwpolley -c conda-forge python=3.13 epcsaft=0.2.2
 conda activate epcsaft
 pip install epcsaft-pse==0.3.0
 ```
 
-Development and CI pin the public Engine 0.2.2 release wheel for CPython 3.13 on Linux x86-64
-with glibc 2.39 or newer (`manylinux_2_39`).
+Published Engine 0.2.2 PyPI wheels currently cover CPython 3.12–3.14 on Linux x86-64
+with glibc 2.39 or newer (`manylinux_2_39_x86_64`). Additional wheel and Conda
+platforms enter support only after qualified candidate and release verification.
 
 ## Homogeneous pressure properties
 
@@ -289,17 +292,15 @@ PrOMMiS `Precipitator` linked to an equilibrium state.
 
 ## MSContactor equilibrium stages
 
-Use two steady-state molar- or mass-flow streams (liquid-liquid or vapor-liquid)
-with distinct property-package phases and at least one boundary feed. Mass-flow
-streams convert kg/s ↔ mol/s through declared physical species molar masses
-(stream `mw_comp`, `molar_masses`, or Engine parameters in kg/mol), requiring
-consistent masses across streams. Disable both stream energy balances and at most
-enable one stream pressure balance. With one pressure balance enabled, omit the
-adapter's `pressure` argument and specify any pressure change on the contactor.
-With both pressure balances disabled, supply `pressure` in Pa or with compatible
-units, as a scalar or indexed by `(time, element)`. Set the boundary feeds and
-initialize the material flows on interior and side states before attaching the
-adapter.
+Use two steady-state liquid–liquid or vapor–liquid streams with distinct
+property-package phases and at least one boundary feed. Use either
+`MaterialFlowBasis.molar` or `MaterialFlowBasis.mass`. Disable both stream energy balances and enable a
+pressure balance on at most one stream (which must carry a feed). When one
+stream owns the stage pressure balance, omit the adapter's `pressure` argument
+and specify any pressure change on the contactor. With both pressure balances
+disabled, supply `pressure` in Pa or with compatible units, as a scalar or indexed
+by `(time, element)`. Set the boundary feeds and initialize the material flows on
+interior and side states before attaching the adapter.
 
 ```python
 from epcsaft_pse import adapt_mscontactor
@@ -316,21 +317,30 @@ audits = stages.audit()
 ```
 
 Each element equilibrates one second of incoming material at the specified
-temperature and its aqueous outlet or specified pressure. The adapter binds
-outlet temperature and pressure when the state blocks declare them. It
-sets and scales component-flow variables from native values in one sweep.
-For states that expose derived flow expressions, initialize their underlying
-state variables. The stage equations bind the flow expressions directly.
+temperature and its pressure-owning outlet or specified pressure. Mass-flow
+stages convert `kg/s` and `mol/s` through species molar masses (`mw_comp` on the
+streams, `molar_masses`, or Engine packet values in `kg/mol`). Reactive
+mass-flow stages require those declared molar masses to conserve mass across
+each reaction within `1e-12` of its mass turnover; when a packet stores rounded
+molar masses, supply mass-consistent `molar_masses` or stream `mw_comp`. The
+adapter binds outlet temperature and pressure when the state blocks declare
+them, and sets and scales component-flow variables from native values in one
+sweep. For states that expose derived flow expressions, initialize their
+underlying state variables; the stage equations bind the flow expressions
+directly.
 
-The stream names default to aqueous and organic. Supply engine_phases to map
-them to different Problem phase names, and species to map flowsheet components
-to Engine IDs. Each common species has an imposed organic outlet. Name an
-aqueous key for each all-shared reaction. For a reaction producing an organic-only
-species, its first such product is the default key. With disjoint component
-lists, IDAES needs heterogeneous_reactions at construction. Pass
-mscontactor_reactions(problem, phases=phase_names, species=species), where
-phase_names maps Engine phases to property-package phases. IDAES retains its
-generation variables in that construction. Direct attachment to a contactor
+Stream names identify Engine phases unless mapped by `engine_phases` (or selected
+via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
+Engine IDs. Each shared species defaults its imposed interphase-transfer row to
+the secondary stream. Optional `reaction_keys` maps reaction names to a
+participating flowsheet species or explicit `(stream, component)` pair; when an
+explicit pair claims a shared species' secondary port, transfer shifts to its
+primary port, and omitted reactions select independent participating rows
+automatically. With disjoint component lists, IDAES needs
+`heterogeneous_reactions` at construction. Pass
+`mscontactor_reactions(problem, model=mixture, phases=phase_names, species=species, flow_basis=..., molar_masses=...)`,
+where `phase_names` maps Engine phases to property-package phases. IDAES retains
+its generation variables in that construction. Direct attachment to a contactor
 with common components substitutes those generation terms into its balances.
 
 For PrOMMiS, pass the same generated package as
@@ -575,11 +585,12 @@ Bash, GitHub CLI, jq, curl, uv and Conda with conda-forge. From the
 repository root, authenticate with `gh auth login`, then run:
 
 ```sh
-scripts/fetch-engine-inputs.sh
+scripts/fetch-engine-inputs.sh --python 3.13
 conda create --yes --override-channels -c conda-forge -n epcsaft-pse-native python=3.13 cyipopt reaktoro
 conda activate epcsaft-pse-native
 uv venv --python "$CONDA_PREFIX/bin/python" --system-site-packages
 uv sync --locked
+uv pip install --python .venv/bin/python --no-deps "$(python3 scripts/engine_pin.py resolve --python 3.13 | jq -er '.wheels[0].wheel_path')"
 export IDAES_DATA="$PWD/build/idaes"
 .venv/bin/idaes get-extensions --distro ubuntu2404
 .venv/bin/ruff check
@@ -587,23 +598,49 @@ export IDAES_DATA="$PWD/build/idaes"
 .venv/bin/pytest --fail-on-skip
 ```
 
-The fetch script checks the downloaded SHA-256 sidecar, computes the wheel's
-checksum, compares GitHub's asset digest, verifies that the annotated `v*`
-release tag in `tannerpolley/epcsaft` points to the pinned commit and checks
-the release manifest against [engine-pin.json](engine-pin.json). It keeps the
-verified wheel under `build/engine-wheels/` because the installed Engine
-hashes its local wheel file to report provenance. The script fetches the
-sodium acetate/water/1-butanol, water/isobutanol, methane/ethane, aqueous electrolyte and halite
-test packets and the S8c Table S1 comparison inputs from the public Engine
-source at the same commit. These files ship separately from the wheel.
+`uv.lock` resolves across CPython 3.12–3.14 without a platform-restricted or
+local-path wheel pin. [engine-pin.json](engine-pin.json) records compatible
+released Engine tags using the Engine's `VERSION/ABI/PLATFORM` wheel manifest
+keys and per-wheel SHA-256 digests, while retaining the `v0.2.2` `cp313` replay
+record for `epcsaft-pse#5` parity checks. `scripts/fetch-engine-inputs.sh`
+selects the host `VERSION/ABI/PLATFORM` wheel (or `--source-only` when Conda
+supplies the Engine, or `--manifest` for a candidate `wheels.json`), verifies
+that the annotated `v*` release tag in `tannerpolley/epcsaft` peels to the
+pinned commit, compares GitHub's asset digest, `.sha256` sidecar, `release.json`
+and wheel archive digest, and keeps the verified wheel under
+`build/engine-wheels/` so `epcsaft.provenance()` hashes its local wheel file.
+The script fetches the sodium acetate/water/1-butanol, water/isobutanol,
+methane/ethane, aqueous electrolyte and halite test packets and the S8c Table S1
+comparison inputs from the public Engine source at the same commit.
 
 Conda supplies the native cyipopt and Reaktoro modules. The virtual environment
 inherits them from its Conda interpreter. The default uv dev group installs
-all three extras for the full test suite. For a PrOMMiS and standard Ipopt
-environment, use `uv sync --locked --no-dev --extra prommis` and install the
-IDAES extensions in that environment. IDAES supplies the Ipopt executable and
-the PyNumero ASL library. The CI `optional-extras` job builds that environment
-and one with no extras, then runs `scripts/check_optional_extras.py`.
+all three extras for the full test suite. For optional-framework environments,
+`watertap`, `prommis` and `reaktoro` remain separately resolvable (for example
+`uv sync --locked --no-dev --extra prommis`). IDAES supplies the Ipopt executable
+and the PyNumero ASL library. The CI `optional-extras` job builds isolated
+`base`, `watertap`, `reaktoro` and `prommis` environments and runs
+`scripts/check_optional_extras.py`; a base import never qualifies optional
+solvers.
+
+`scripts/check_joint_install.py` verifies built `epcsaft-pse` distributions and
+clean-environment joint installs (`pip check`, installed provenance, native ASL
+`fgh=2` evaluation, and `EpcsaftBlock` initialization and audit). Routine CI
+runs the `0.2.2` wheel floor across CPython 3.12, 3.13 and 3.14 alongside the
+released (`2.13.0`) and pinned (`ebea0f54`) IDAES full-dependency jobs and
+`optional-extras`. For candidate or release checks, use `workflow_dispatch` or
+`workflow_call`. The `candidate-wheels` job checks all 15 `epcsaft[idaes]` +
+`epcsaft-pse` pairs (CPython 3.12–3.14 × five wheel platforms). The
+`candidate-conda` job retains the Conda Engine on `linux-64`, `win-64`,
+`osx-arm64` and `osx-64`.
+
+For dry runs, prefer `engine_run_id` and `conda_run_id` with
+`ENGINE_CANDIDATE_TOKEN` scoped to **Actions read** on `tannerpolley/epcsaft`.
+This downloads `release-assets` and `conda-packages-*` without write access.
+A published `v*` tag uses the workflow token. To fetch a `dry-run-v*` draft
+by `engine_tag`, [GitHub requires push access](https://docs.github.com/en/rest/releases/releases#list-releases).
+Use that route only with a push-authorized identity and **Contents write**
+on the Engine repository.
 
 The full-dependency job also runs on the pinned phase-routing IDAES
 (`uv pip install --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@ebea0f5442c8339d2732a30cf125d43329e43f08"`).
