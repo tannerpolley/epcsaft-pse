@@ -688,11 +688,13 @@ def test_isothermal_reactive_vl_mea_stage_handoff_for_p8() -> None:
             inlet.flow[j].fix(feed_dict.get(j, 0.0))
             out.flow[j].set_value(direct.amounts[p_idx] * x[MEA.index(j)])
 
+    m.fs.delta_t = p.Var(units=u.K)
+    m.fs.delta_t.fix(-0.01)
     adapter = adapt_mscontactor(
         unit,
         model=model,
         problem=prob,
-        temperature=R_Q0[0],
+        temperature=R_Q0[0] * u.K + m.fs.delta_t,
         counter_ion=OH,
         identity_component=AMINE,
         minimum_gap=0.01,
@@ -701,12 +703,32 @@ def test_isothermal_reactive_vl_mea_stage_handoff_for_p8() -> None:
     # 3 shared volatile transfers + 5 independent liquid reactions = 8 imposed rows, 4 conserved outlets.
     assert len(adapter.imposed) == 8
     assert np.linalg.matrix_rank(adapter.stoichiometric_submatrix) == 8
+
+    # Release the specification after attachment, holding outlet temperatures still. The vapor CO2
+    # row is outlet minus equilibrium flow, so its slope is the negative direct slope.
+    m.fs.delta_t.unfix()
+    m.fs.target = p.Constraint(expr=m.fs.delta_t == 0 * u.K)
+    row = adapter.stages[0, 1].equilibrium.output_constraints["phase_comp_amount", ("V", MEA[0])]
+    jac, nlp = iscale.get_jacobian(m, scaled=False)
+    (i,) = nlp.get_constraint_indices([row])
+    (j,) = nlp.get_primal_indices([m.fs.delta_t])
+    h = 0.001  # K, centered inside the working interval
+    flows = []
+    for shift in (h, -h):
+        perturbed = eq.solve_equilibrium(model, replace(prob, T=R_Q0[0] + p.value(m.fs.delta_t) + shift))
+        assert perturbed.success, perturbed.message
+        flows.append(perturbed.amounts[1] * perturbed.phase_mole_fractions(1)[0])
+    direct_slope = (flows[0] - flows[1]) / (2 * h)
+    print("Vapor CO2 temperature derivative, direct difference", -jac[i, j], direct_slope)
+    assert -jac[i, j] == pytest.approx(direct_slope, rel=1e-6, abs=0)
+
     _solve_coupled(m)
     _assert_square_full_rank(m)
 
     total_in = sum(liq_feed.values()) + sum(vap_feed.values())
     for p_idx, s in ((0, "liquid"), (1, "vapor")):
         st = getattr(unit, s)[0, 1]
+        assert p.value(st.temperature) == pytest.approx(R_Q0[0], abs=1e-8)
         x = direct.phase_mole_fractions(p_idx)
         for j in st.component_list:
             _assert_amount_parity(float(p.value(st.flow[j])), direct.amounts[p_idx] * x[MEA.index(j)], total_in)
