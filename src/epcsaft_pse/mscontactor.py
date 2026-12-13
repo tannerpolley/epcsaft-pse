@@ -17,6 +17,7 @@ from typing import Any
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 
+from ._contactor.dynamics import attach_dynamics
 from ._contactor.energy import (
     _inlet_enthalpy,
     admit_energy_phases,
@@ -68,11 +69,20 @@ def adapt_mscontactor(
     molar_masses: Mapping[str, Any] | None = None,
     counter_ion: str | None = None,
     energy: bool = False,
+    volume: Any = None,
+    initial_holdup: Any = None,
+    outlet_closure: Any = None,
+    initial: str = "state",
     **options: Any,
 ) -> ContactorEquilibrium:
     """Attach equilibrium stages to an initialized MSContactor or PrOMMiS SolventExtraction.
 
-    Admits steady-state liquid-liquid or vapor-liquid stages with molar or mass material-flow
+    With volume (m³), supply initial_holdup (mol by species), energy=True and
+    outlet_closure(stage, t, e) returning two equations. The dynamic flowsheet
+    must contain the complete grid before attachment. Discretize BACKWARD afterward.
+    initial="state" fixes initial inventories, "steady" fixes their derivatives.
+
+    Without volume, admits steady-state liquid-liquid or vapor-liquid stages with molar or mass material-flow
     terms. Stream names identify Engine phases unless mapped explicitly by ``engine_phases``;
     select stream aliases via ``streams`` (or ``aqueous``/``organic``) or let a two-stream
     contactor use its declared stream pair. Component aliases (flowsheet to Engine) apply to
@@ -95,8 +105,16 @@ def adapt_mscontactor(
             f"Unsupported MSContactor equilibrium options: {sorted(other)}"
         )
     unit, stream_pair = admit_unit(unit, aqueous, organic, streams=streams)
-    admit_flow_basis(unit, energy=energy)
+    admit_flow_basis(unit, fixed_volume=volume is not None)
     require_unstaged(unit)
+    if volume is None:
+        if initial_holdup is not None or outlet_closure is not None or initial != "state":
+            raise ValueError("Dynamic initial conditions and outlet_closure require volume")
+    else:
+        if not energy:
+            raise ValueError("Fixed volume requires energy=True")
+        if reaction_keys is not None or problem.reactions or counter_ion is not None or any(model.parameters.charge_numbers):
+            raise ValueError("Fixed volume requires neutral nonreactive stages without reaction_keys")
     solids = problem.solids
     problem = admit_solid(problem, model=model, energy=energy)
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
@@ -110,6 +128,15 @@ def adapt_mscontactor(
         pressure=pressure,
     )
     resolved_masses = resolve_molar_masses(unit, stream_pair, model, names, molar_masses)
+    if volume is not None:
+        with preserve_initialization(unit, enabled=True):
+            return attach_dynamics(
+                unit, model=model, problem=problem, streams=canonical_streams,
+                native_phase=native_phase, names=names, phases=phases, molar_masses=resolved_masses,
+                temperature=temperature, pressure=pressure, identity_component=identity_component,
+                volume=volume, initial_holdup=initial_holdup, outlet_closure=outlet_closure,
+                initial=initial, options=options,
+            )
     package, imposed, matrix = stage_reactions(
         unit,
         model,
@@ -122,7 +149,7 @@ def adapt_mscontactor(
         molar_masses=resolved_masses,
         reaction_keys=reaction_keys or {},
     )
-    with preserve_initialization(unit, solids):
+    with preserve_initialization(unit, enabled=bool(solids)):
         unit.equilibrium_stages = assemble_stages(
             unit,
             model=model,

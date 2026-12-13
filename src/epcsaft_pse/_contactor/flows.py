@@ -18,9 +18,15 @@ MASS_FLOW = u.kg / u.s
 MOLAR_MASS = u.kg / u.mol
 
 
-def admit_flow_basis(unit: Any, *, energy: bool = False) -> Any:
+def admit_flow_basis(unit: Any, *, fixed_volume: bool = False) -> Any:
     """Validate steady-state molar or mass material flows on ``unit``."""
-    _ = energy
+    if fixed_volume:
+        if unit.config.dynamic or unit.config.has_holdup:
+            raise ValueError("Fixed volume requires MSContactor(dynamic=False, has_holdup=False)")
+        if any(cfg.has_pressure_balance for cfg in unit.config.streams.values()):
+            raise ValueError("Fixed volume requires has_pressure_balance=False on both streams")
+        if unit.config.heterogeneous_reactions is not None:
+            raise ValueError("Fixed volume does not admit a heterogeneous_reactions package")
     if unit.config.dynamic or unit.flow_basis not in (MaterialFlowBasis.molar, MaterialFlowBasis.mass):
         raise ValueError("Stage equilibrium requires a steady-state molar- or mass-flow MSContactor")
     for s in unit.streams:
