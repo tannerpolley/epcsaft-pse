@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Tag or commit to publish, for example v0.2.0 (empty uses the dispatched ref)
+        description: Tag or commit to publish, for example v0.3.1 (empty uses the dispatched ref)
         type: string
         default: ""
 
@@ -24,11 +24,15 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
+          python-version: "3.13"
           enable-cache: false
       - name: Build and check distributions
+        env:
+          TARGET_REF: ${{ inputs.ref || github.ref_name }}
         run: |
           uv build --out-dir dist
           uvx twine check --strict dist/*
+          python3 scripts/check_joint_install.py check-distributions dist --tag "$TARGET_REF"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
