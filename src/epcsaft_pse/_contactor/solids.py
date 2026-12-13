@@ -145,7 +145,7 @@ def select_solid(block: Any) -> None:
     fluid = replace(cfg.problem, feed=eq.Amounts(amounts), T=value(block._state[0]), P=value(block._state[1]))
     trial = eq.solve_equilibrium(cfg.model, fluid)
     stage = block.parent_block()
-    stage.solid_removal = Var(units=MOLAR_FLOW, bounds=(0, None), initialize=0)
+    stage.solid_removal = Var(units=MOLAR_FLOW, bounds=(0, None))
     if trial.success:
         if _native_index(block, trial) <= SATURATION_THRESHOLD:
             stage.solid_removal.fix(0.0)

@@ -334,8 +334,12 @@ def test_refusals_preserve_both_native_messages_and_unit(monkeypatch: pytest.Mon
 
 
 
-def test_refused_attachment_keeps_loaded_flowsheet_solution() -> None:
-    m, cfg = _case(7)
+@pytest.mark.parametrize("li", [7, 1, 4])
+def test_refused_attachment_keeps_loaded_flowsheet_solution(li: float) -> None:
+    m, cfg = _case(li, cascade=li != 7)
+    if li != 7:
+        # Fail stage two after initializing an absent or occupied solid on stage one.
+        m.fs.unit.liquid_side_stream_state[0, 2].flow[LI].fix(1.1)
     m.upstream = p.Var()
     outlet = m.fs.unit.liquid[0, 1]
     initial = SolverResults()
@@ -351,7 +355,7 @@ def test_refused_attachment_keeps_loaded_flowsheet_solution() -> None:
         return {k: v["Value"] for k, v in saved.solution[0].variable.items()}
 
     before = current_values()
-    with pytest.raises(ValueError, match="phase V vanished"):
+    with pytest.raises(ValueError, match="phase V vanished" if li == 7 else "Charge imbalance"):
         adapt_mscontactor(m.fs.unit, **cfg)
     assert current_values() == before
     outlet.temperature.set_value(T + 1)
