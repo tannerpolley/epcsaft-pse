@@ -51,6 +51,7 @@ from test_mscontactor_flows import (
     FluidStreamParameters,
     _assert_amount_parity,
     _assert_square_full_rank,
+    consistent_mea_masses,
 )
 
 from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
@@ -135,22 +136,6 @@ def _mass_rate(state: Any, comp: str, basis: Any, mw: dict[str, float]) -> float
     return val * mw[comp] if basis == MaterialFlowBasis.molar else val
 
 
-def _consistent_mea_masses(water_mw: float) -> dict[str, float]:
-    """Stoichiometrically exact species molar masses (kg/mol) conserving mass across R1-R5."""
-    m_co2, m_mea, m_h = 0.04401, 0.06108, 0.00100794
-    return {
-        CO2: m_co2,
-        AMINE: m_mea,
-        WATER: water_mw,
-        AMINEH: m_mea + m_h,
-        CARBAMATE: m_mea + m_co2 - m_h,
-        HCO3: water_mw + m_co2 - m_h,
-        CO3: water_mw + m_co2 - 2.0 * m_h,
-        "hydronium-cation": water_mw + m_h,
-        OH: water_mw - m_h,
-    }
-
-
 def _build_single_stage_mea(
     *,
     flow_basis: Any = MaterialFlowBasis.molar,
@@ -163,9 +148,10 @@ def _build_single_stage_mea(
 ) -> tuple[Mixture, eq.Problem, Any, Any, dict[str, float], list[float], list[float], float, float]:
     model, target = mea_reference()
     stage_prob = target(R_Q0)
+    is_mass = flow_basis == MaterialFlowBasis.mass
     mw = (
-        _consistent_mea_masses(water_mw_override)
-        if water_mw_override is not None
+        (consistent_mea_masses(water_mw_override) if water_mw_override is not None else consistent_mea_masses())
+        if is_mass
         else dict(zip(MEA, model.parameters.molar_masses, strict=True))
     )
 
@@ -259,6 +245,7 @@ def _build_single_stage_mea(
         minimum_gap=0.01,
         continuation=CONTINUATION,
         engine_phases={"liquid": "L", "vapor": "V"},
+        molar_masses=mw if is_mass else None,
         energy=True,
     )
     return model, stage_prob, m, adapter, mw, nl, nv, hl, hv
@@ -356,7 +343,7 @@ def test_distinct_inlet_isothermal_duty_and_adiabatic_temperature_match_direct_t
     assert abs(_bound_co2(delta_ph)) / R_Q0[2] >= 1e-3
     assert abs(ph_temp - R_Q0[0]) >= 0.5
 
-    # Double-count negative control: source-law Σ ξ_r ΔH_r exceeds isothermal tolerance by >= 100x (~1.17e9x).
+    # Double-count negative control: source-law Σ ξ_r ΔH_r exceeds isothermal tolerance by >= 100x (~1.17e7x).
     extra_iso = _double_count_extra_heat(stage_prob, R_Q0[0], delta_tp)
     extra_ad = _double_count_extra_heat(stage_prob, ph_temp, delta_ph)
     assert extra_iso == pytest.approx(-2743.787142, rel=1e-8, abs=1e-6)
@@ -439,7 +426,7 @@ def test_distinct_inlet_isothermal_duty_and_adiabatic_temperature_match_direct_t
         for s in ("liquid", "vapor")
         for j in getattr(unit_ad, s).component_list
     )
-    if water_mw is not None:
+    if flow_basis == MaterialFlowBasis.mass:
         assert abs(dm_stoich) <= 1e-15 * m_in
         assert abs(m_out - m_in) <= 1e-10 * m_in
     else:
@@ -493,7 +480,8 @@ def test_two_stage_reactive_vl_cascade_with_side_feed_closes_single_enthalpy_bas
     """Two-stage countercurrent reactive VL cascade with stage-1 liquid side feed, interstage closure, and swapped streams."""
     model, target = mea_reference()
     stage_prob = target(R_Q0)
-    mw = dict(zip(MEA, model.parameters.molar_masses, strict=True))
+    is_mass = flow_basis == MaterialFlowBasis.mass
+    mw = consistent_mea_masses() if is_mass else dict(zip(MEA, model.parameters.molar_masses, strict=True))
     anchor = eq.solve_equilibrium(model, stage_prob)
     assert anchor.success and anchor.phase_count == 2
 
@@ -564,6 +552,7 @@ def test_two_stage_reactive_vl_cascade_with_side_feed_closes_single_enthalpy_bas
         derivatives=derivatives,
         streams=stream_order,
         engine_phases={liq_s: "L", vap_s: "V"},
+        molar_masses=mw if is_mass else None,
         energy=True,
     )
     adapter.stages[0, 1].heat_duty.fix(q1_spec)
@@ -777,12 +766,18 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match="unfixed after attachment"):
         _solve_energy(m_drift)
 
-    # 7. Conflicting or stoichiometrically inconsistent stream molar masses in mass basis, and reaction species outside liquid support.
+    # 7. Rounded packet masses, conflicting or stoichiometrically inconsistent stream molar masses in mass basis,
+    # and reaction species outside liquid support.
+    _, unit_rounded_mw = fresh_unit(flow_basis=MaterialFlowBasis.mass)
+    with pytest.raises(ValueError, match="does not conserve mass"):
+        adapt_mscontactor(unit_rounded_mw, model=model, **base_kwargs)
+    assert not hasattr(unit_rounded_mw, "equilibrium_stages")
+
     _, unit_inconsistent_mw = fresh_unit(flow_basis=MaterialFlowBasis.mass, liq_mw={**mw, WATER: 0.018})
     with pytest.raises(ValueError, match="conflicting molar masses|does not conserve mass"):
         adapt_mscontactor(unit_inconsistent_mw, model=model, **base_kwargs)
 
-    consistent_018 = _consistent_mea_masses(0.018)
+    consistent_018 = consistent_mea_masses(0.018)
     _, unit_conflict_mw = fresh_unit(flow_basis=MaterialFlowBasis.mass, liq_mw=consistent_018)
     with pytest.raises(ValueError, match="conflicting molar masses|conflicts with stream mw_comp"):
         adapt_mscontactor(unit_conflict_mw, model=model, molar_masses={WATER: 0.01801528}, **base_kwargs)

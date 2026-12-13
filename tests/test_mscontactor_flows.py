@@ -134,6 +134,24 @@ def _mass_flow(st: Any, key: str, basis: Any, mw: dict[str, float]) -> float:
     return raw * mw[key] if basis == MaterialFlowBasis.molar else raw
 
 
+def consistent_mea_masses(water_mw: float = 0.01801528) -> dict[str, float]:
+    """Mass-consistent MEA species molar masses (kg/mol) conserving mass across R1-R5."""
+    mh, mc, mn, mo = 0.00100794, 0.0120107, 0.0140067, 0.0159994
+    m_co2 = mc + 2.0 * mo
+    m_mea = 2.0 * mc + 7.0 * mh + mn + mo
+    return {
+        "carbon-dioxide": m_co2,
+        "monoethanolamine": m_mea,
+        "water": water_mw,
+        "protonated-monoethanolamine": m_mea + mh,
+        "carbamate-anion": m_mea + m_co2 - mh,
+        "bicarbonate-anion": water_mw + m_co2 - mh,
+        "carbonate-anion": water_mw + m_co2 - 2.0 * mh,
+        "hydronium-cation": water_mw + mh,
+        "hydroxide-anion": water_mw - mh,
+    }
+
+
 def _build_vle_contactor(
     flow_basis: Any,
     *,
@@ -1032,18 +1050,7 @@ def test_reactive_mass_consistency_refusal_and_consistent_mass_closure() -> None
 
     # Positive closure evidence: supplying atomic-weight-consistent molar_masses (preserving water = 0.01801528 kg/mol)
     # closes total mass and conserved inventories to 1e-12 with native equilibrium parity.
-    mh, mc, mn, mo = 0.00100794, 0.0120107, 0.0140067, 0.0159994
-    consistent_mea_mw = {
-        "carbon-dioxide": mc + 2 * mo,
-        "monoethanolamine": 2 * mc + 7 * mh + mn + mo,
-        "water": 2 * mh + mo,
-        "protonated-monoethanolamine": 2 * mc + 8 * mh + mn + mo,
-        "carbamate-anion": 3 * mc + 6 * mh + mn + 3 * mo,
-        "bicarbonate-anion": mh + mc + 3 * mo,
-        "carbonate-anion": mc + 3 * mo,
-        "hydronium-cation": 3 * mh + mo,
-        "hydroxide-anion": mh + mo,
-    }
+    consistent_mea_mw = consistent_mea_masses()
     direct = eq.solve_equilibrium(mea_model, mea_prob)
     assert direct.success and direct.phase_count == 2
 
