@@ -228,12 +228,13 @@ def assemble_stages(
             guess = _stage_specification(temperature, t, e, u.K)
             stage_t.set_value(value(u.convert(guess, u.get_units(stage_t))))
         else:
-            t_spec = _stage_specification(temperature, t, e, u.K)
+            # An unfixed outlet would request a thermal derivative even for a fixed specification.
+            stage_t = _stage_specification(temperature, t, e, u.K)
             if getattr(t_out, "temperature", None) is None and getattr(other_t_out, "temperature", None) is not None:
-                stage_t = _bind_stage_state(stage, "temperature_specification", other_t_out, "temperature", t_spec)
+                _bind_stage_state(stage, "temperature_specification", other_t_out, "temperature", stage_t)
             else:
-                stage_t = _bind_stage_state(stage, "temperature_specification", t_out, "temperature", t_spec)
-                _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", stage_t)
+                outlet_t = _bind_stage_state(stage, "temperature_specification", t_out, "temperature", stage_t)
+                _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", outlet_t)
         if energy:
             _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", stage_t)
 

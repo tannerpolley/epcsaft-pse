@@ -1,4 +1,4 @@
-"""S3 acceptance cases. All packet data and callbacks belong to the pinned release."""
+"""Pressure properties against installed Engine callbacks and the pinned packet inputs."""
 
 import math
 from typing import Any
@@ -23,8 +23,10 @@ from idaes.models.properties.modular_properties.base.generic_property import (  
 from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 
-from epcsaft_pse import EpcsaftBlock
+from epcsaft_pse import ActivityReferenceError, EpcsaftBlock
 
+EXACT = "osmotic_pressure"
+ESTIMATE = "osmotic_pressure_constant_volume"
 BRINE = "held-cameretti-sadowski-2008/3"
 CASES = {
     "N1": ("gross-2001-methane-ethane/3", ("methane", "ethane"), (0.3, 0.7)),
@@ -79,7 +81,7 @@ def case(case_id: str, basis: str, outputs: Any = None, packet: str | None = Non
         composition=m.flow,
         index=("Liq",),
         species=dict(zip(keys, ids)),
-        solvent=keys[0],
+        solvent=options.pop("solvent", keys[0]),
         counter_ion=keys[-1] if case_id != "N1" else None,
         outputs=outputs,
         **options,
@@ -126,11 +128,12 @@ def test_mass_discrepancy_binding_and_scaling() -> None:
             state={"temperature": 298.15, "pressure": 1e5},
             composition={j: m.flow[j] for j in NACL},
             counter_ion=NACL[-1],
+            solvent="water",
             molar_masses={"water": 0.018, **ION_MASS},
             outputs={
                 ("density", None): m.density,
                 ("ln_water_activity", None): None,
-                ("osmotic_pressure", None): None,
+                (ESTIMATE, None): None,
             },
         )
     m.b.initialize()
@@ -144,7 +147,7 @@ def test_mass_discrepancy_binding_and_scaling() -> None:
         assert iscale.get_scaling_factor(m.b.output_constraints[key]) == factor
     m.flow["water"].set_value(2 * p.value(m.flow["water"]))
     m.b.update_scaling()
-    pi = m.b.outputs["osmotic_pressure", None]
+    pi = m.b.outputs[ESTIMATE, None]
     factor = iscale.get_scaling_factor(pi)
     assert not math.isclose(factor, 1 / p.value(pi), rel_tol=1e-6)
     m.b.initialize()
@@ -205,7 +208,7 @@ def test_negative_elimination_and_zero_ion_denominator() -> None:
 
 
 def test_water_and_osmotic_pressure_at_unit_molality() -> None:
-    keys = [(s, None) for s in ("ln_water_activity", "water_activity", "osmotic_pressure")]
+    keys = [(s, None) for s in ("ln_water_activity", "water_activity", ESTIMATE)]
     m = case("C1", "mol/kg", outputs=dict.fromkeys(keys))
     for v in m.flow.values():
         v.set_value(1)
@@ -257,7 +260,7 @@ def test_saturation_matches_engine_generic_package() -> None:
 
 
 def test_first_order_and_ion_floor(caplog: pytest.LogCaptureFixture) -> None:
-    key = ("osmotic_pressure", None)
+    key = (ESTIMATE, None)
     with caplog.at_level("INFO", logger="epcsaft_pse"):
         m = case("C1", "mol/s", {key: None}, derivatives="first_order", ion_floor=1e-12)
     assert m.b.derivatives == "first_order"
@@ -293,7 +296,8 @@ def test_live_zero_ions_and_constant_reference() -> None:
         ("N1", ("density", None)),
         ("C1", ("ln_fugacity_coefficient", "fs_sodium-cation")),
         ("C2", ("molar_enthalpy", None)),
-        ("C1", ("osmotic_pressure", None)),
+        ("C1", (ESTIMATE, None)),
+        *([("C1", (EXACT, None))] if hasattr(engine, "OsmoticPressureStatus") else []),
         ("C1", ("saturation_index", "halite")),
     ],
 )
@@ -301,6 +305,8 @@ def test_asl_jacobian_and_hessian(case_id: str, key: tuple[str, str | None]) -> 
     options = halite_declaration() if key[0] == "saturation_index" else {}
     packet = "held-2014-strategy2/1" if options else None
     m = case(case_id, "kg/s", {key: None}, packet, **options)
+    if key[0] == EXACT:
+        m.P.set_value(500)  # bar, an admitted shifted pure-water endpoint
     if options:
         m.T.set_value(310)  # interior of the Clarke–Glew law
     m.b.initialize()
@@ -324,11 +330,11 @@ def test_asl_jacobian_and_hessian(case_id: str, key: tuple[str, str | None]) -> 
         if var is output:
             continue
         if var is m.T:
-            h = 0.03 if key[0] == "osmotic_pressure" else 1e-3  # K
+            h = 0.03 if key[0] in (ESTIMATE, EXACT) else 1e-3  # K
         elif var is m.P:
             # The common -log(P) terms cancel from SI and water activity. A
             # larger step resolves the remaining pressure curvature at 1 bar.
-            h = 0.2 if key[0] in ("osmotic_pressure", "saturation_index") else 1e-4  # bar
+            h = 0.2 if key[0] in (ESTIMATE, EXACT, "saturation_index") else 1e-4  # bar
         else:
             h = base[j] * 1e-4  # relative mass flow
         offset = np.eye(len(base))[j] * h
@@ -424,6 +430,7 @@ def test_molality_and_partial_molar_mass_warnings() -> None:
             state={"temperature": 298.15, "pressure": 1e5},
             composition=m.molality,
             counter_ion=NACL[-1],
+            solvent="water",
             outputs={("water_activity", None): None},
         )
     m.b.initialize()
@@ -438,6 +445,7 @@ def test_molality_and_partial_molar_mass_warnings() -> None:
             state={"temperature": 298.15, "pressure": 1e5},
             composition=m_explicit.molality,
             counter_ion=NACL[-1],
+            solvent="water",
             molar_masses={"water": 0.018 * u.kg / u.mol},
             outputs={("water_activity", None): None},
         )
@@ -475,7 +483,8 @@ def test_default_ion_floor_and_fixed_ion_bounds(caplog: pytest.LogCaptureFixture
             state={"temperature": 298.15 * u.K, "pressure": 1e5 * u.Pa},
             composition=m.flow,
             counter_ion="chloride-anion",
-            outputs={("osmotic_pressure", None): None},
+            solvent="water",
+            outputs={(ESTIMATE, None): None},
         )
     assert m.flow["water"].lb is None
     assert m.flow["sodium-cation"].lb == 1e-20
@@ -488,7 +497,7 @@ def test_default_ion_floor_and_fixed_ion_bounds(caplog: pytest.LogCaptureFixture
     m.flow["water"].fix()
     m.flow["chloride-anion"].fix()
     m.b.initialize()
-    m.obj = p.Objective(expr=m.b.outputs["osmotic_pressure", None])
+    m.obj = p.Objective(expr=m.b.outputs[ESTIMATE, None])
     solver = p.SolverFactory("ipopt")
     solver.options["bound_relax_factor"] = 0.0
     result = solver.solve(m, tee=False)
@@ -514,3 +523,195 @@ def test_default_ion_floor_and_fixed_ion_bounds(caplog: pytest.LogCaptureFixture
 
     m_none = case("C1", "mol/s", {("density", None): None}, ion_floor=None)
     assert all(v.lb is None for v in m_none.flow.values())
+
+
+@pytest.mark.parametrize(
+    "case_id, name, solvent, phase, message",
+    [
+        ("C1", EXACT, None, "liquid", "explicit neutral solvent"),
+        ("C1", "water_activity", None, "liquid", "explicit neutral solvent"),
+        ("C1", ESTIMATE, "water", "liquid", "neutral flowsheet species"),
+        ("C1", "solvent_activity", "fs_sodium-cation", "liquid", "neutral flowsheet species"),
+        ("N1", "ln_solvent_activity", "fs_ethane", "vapor", "liquid phase"),
+        ("N1", "ln_water_activity", "fs_ethane", "liquid", "require water"),
+    ],
+)
+def test_solvent_declaration(case_id: str, name: str, solvent: str | None, phase: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        case(case_id, "mol/s", {(name, None): None}, solvent=solvent, phase=phase)
+
+
+def test_renamed_solvent_molality_and_fixed_ionic_reference() -> None:
+    model = mixture(BRINE, (NACL[1], NACL[0], NACL[2]))
+    m = p.ConcreteModel()
+    m.T = p.Var(initialize=298.15, units=u.K)
+    m.T.fix()
+    mean = ("ln_mean_activity_coefficient", ("Na", "Cl"))
+    m.b = EpcsaftBlock(
+        model=model, state={"temperature": m.T, "pressure": 3e6},
+        species={"Cl": NACL[2], "Na": NACL[1], "H2O": "water"},
+        composition={"Na": 1, "Cl": 1}, basis="mol/kg", solvent="H2O", counter_ion="Cl",
+        outputs={mean: None, ("water_activity", None): None},
+    )
+    amounts = [1, 1 / model.parameters.molar_masses[1], 1]
+    x = [n / sum(amounts) for n in amounts]
+    for t in (298.15, 310):
+        if t != 298.15:
+            m.T.fix(t)
+            with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+                m.b.initialize()
+            m.b.refresh_activity_reference()
+        m.b.initialize()
+        reference = model.reference(t, 1e5, solvent_fractions=[0, 1, 0], ions=NACL[1:], stoichiometry=(1, 1))
+        phi = model.state(t, P=3e6, x=x, phase="liquid").log_fugacity_coefficient
+        assert phi and phi[0] is not None and phi[2] is not None and reference.log_fugacity
+        expected = (phi[0] + phi[2] - sum(reference.log_fugacity)) / 2 + math.log(30 * x[1])
+        assert p.value(m.b.outputs[mean]) == pytest.approx(expected, rel=1e-10)
+        solvent = model.reference(t, 3e6, solvent_fractions=[0, 1, 0])
+        assert p.value(m.b.outputs["water_activity", None]) == pytest.approx(
+            solvent.solvent_activity(x=x).solvent_activity, rel=1e-10
+        )
+
+
+# Both wheels identify as 0.2.2. Exercise the appropriate contract without skipped cases.
+if not hasattr(engine, "OsmoticPressureStatus"):
+    @pytest.mark.parametrize("name, solvent", [
+        (EXACT, "fs_water"), ("solvent_activity", "fs_water"), ("speed_of_sound", None),
+        (ESTIMATE, "fs_ethane"),
+    ])
+    def test_unsupported_engine_features(name: str, solvent: str | None) -> None:
+        with pytest.raises(NotImplementedError, match=f"Installed Engine.*{name}"):
+            case("N1" if solvent == "fs_ethane" else "C1", "mol/s", {(name, None): None}, solvent=solvent)
+
+else:
+    @pytest.mark.parametrize("mode", ["exact", "first_order"])
+    @pytest.mark.parametrize("refusal_first", [True, False])
+    def test_ethane_solvent_and_independent_pressure_rows(mode: str, refusal_first: bool) -> None:
+        names = (EXACT, ESTIMATE, "ln_solvent_activity", "solvent_activity")
+        order = names if refusal_first else names[::-1]
+        m = case("N1", "mol/s", {(k, None): None for k in order}, solvent="fs_ethane", derivatives=mode)
+        m.T.set_value(200)
+        m.P.set_value(500)
+        m.flow["Liq", "fs_ethane"].set_value(1.70)
+        m.b.initialize()
+        assert_units_consistent(m)
+        model = m.b.config.model
+        ref = model.reference(200, 5e7, solvent_fractions=[0, 1])
+        x = [0.15, 0.85]
+        exact = ref.osmotic_pressure(x=x, solvent="ethane")
+        estimate = ref.osmotic_pressure_constant_volume(x=x, solvent="ethane")
+        activity = ref.solvent_activity(x=x).solvent_activity
+        got = [p.value(m.b.outputs[k, None]) for k in names]
+        assert got == pytest.approx([exact.value, estimate, math.log(activity), activity], rel=1e-10)
+        assert 0 < got[0] < got[1]
+        assert u.convert(m.b.outputs[EXACT, None], to_units=u.bar)() == pytest.approx(exact.value / 1e5)
+        log_key = ("ln_solvent_activity", None)
+        iscale.set_scaling_factor(m.b.outputs[log_key], 3)
+        iscale.set_scaling_factor(m.b.output_constraints[log_key], 4)
+        for pressure, refresh in [(1, m.b.initialize), (2, m.b.update_scaling)]:
+            m.P.set_value(pressure)
+            with pytest.raises(RuntimeError, match="NoCrossing"):
+                refresh()
+            ref = model.reference(200, pressure * 1e5, solvent_fractions=[0, 1])
+            estimate = ref.osmotic_pressure_constant_volume(x=x, solvent="ethane")
+            activity = ref.solvent_activity(x=x).solvent_activity
+            if pressure == 1:
+                initialized = [estimate, math.log(activity), activity]
+            # Scaling alone must leave the last initialized values unchanged.
+            assert [p.value(m.b.outputs[k, None]) for k in names[1:]] == pytest.approx(initialized, rel=1e-10)
+            assert m.b.outputs[EXACT, None].value is None
+            for name, amount in ((ESTIMATE, estimate), ("solvent_activity", activity)):
+                key = (name, None)
+                for obj in (m.b.outputs[key], m.b.output_constraints[key]):
+                    assert iscale.get_scaling_factor(obj) == pytest.approx(1 / amount, rel=1e-10, abs=0)
+            assert iscale.get_scaling_factor(m.b.outputs[log_key]) == 3
+            assert iscale.get_scaling_factor(m.b.output_constraints[log_key]) == 4
+        m.flow["Liq", "fs_methane"].set_value(0)
+        m.b.initialize()
+        assert [p.value(m.b.outputs[k, None]) for k in names] == [0, 0, 0, 1]
+
+
+    def test_exact_water_refusals() -> None:
+        model = mixture(BRINE, NACL)
+        for t, pressure, x, options, status in (
+            (650, 100, [1, 0, 0], None, "PressureLimit"),
+            (298.15, 5e7, [0.92, 0.04, 0.04], {"EQUILIBRIUM_ROW_RESIDUAL": math.ulp(1.0)**2}, "Unresolved"),
+        ):
+            m = p.ConcreteModel()
+            m.b = EpcsaftBlock(
+                model=engine.Mixture(model.parameters, solver_options=options),
+                state={"temperature": t, "pressure": pressure},
+                composition=dict(zip(NACL, x)), basis="mol/s", solvent="water", counter_ion=NACL[-1],
+                outputs={(EXACT, None): None},
+            )
+            with pytest.raises(RuntimeError, match=status):
+                m.b.initialize()
+
+
+    def test_responses_without_solvent_in_both_derivative_modes() -> None:
+        units = {
+            "compressibility_factor": u.dimensionless,
+            "speed_of_sound": u.m / u.s,
+            "isothermal_compressibility": u.Pa**-1,
+            "isobaric_expansivity": u.K**-1,
+            "joule_thomson_coefficient": u.K / u.Pa,
+        }
+        observables = [getattr(engine.PropertyObservable, name.title().replace("_", "")) for name in units]
+        bar = engine.PressureActionDirection(pressure=1e5, composition=[0, 0])
+        for mode in ("exact", "first_order"):
+            m = case("N1", "mol/s", {(k, None): None for k in units}, solvent=None, derivatives=mode)
+            m.T.set_value(200)
+            m.P.set_value(500)
+            m.flow["Liq", "fs_ethane"].set_value(1.70)
+            m.b.initialize()
+            assert_units_consistent(m)
+            model = m.b.config.model
+            m.obj = p.Objective(expr=m.b.outputs["compressibility_factor", None])
+            nlp = PyomoNLP(m)
+            col = nlp.get_primal_indices([m.P])[0]
+            jac = nlp.evaluate_jacobian().toarray()
+            for order in ([1, 2] if mode == "exact" else [1]):
+                native = model.pressure_actions(
+                    200, 5e7, x=[0.15, 0.85], phase="liquid", observables=observables, directions=[bar] * order
+                )
+                for (name, unit), expected in zip(units.items(), native.results, strict=True):
+                    key = (name, None)
+                    row = nlp.get_constraint_indices([m.b.output_constraints[key]])[0]
+                    if order == 1:
+                        value = u.convert(m.b.outputs[key], to_units=unit)
+                        assert p.value(value) == pytest.approx(expected.value, rel=1e-10, abs=0)
+                        derivative = -jac[row, col]  # residual = output − callback
+                    else:
+                        nlp.set_duals(np.eye(len(units))[row])
+                        derivative = -nlp.evaluate_hessian_lag().toarray()[col, col]
+                    assert derivative == pytest.approx(expected.action, rel=1e-10, abs=0)
+
+
+@pytest.mark.parametrize("refusal_first", [True, False])
+def test_vapor_mechanical_response_without_calorics(refusal_first: bool) -> None:
+    model = engine.Mixture(mixture(*CASES["N1"][:2]).parameters)
+    m = p.ConcreteModel()
+    m.P = p.Var(units=u.Pa)
+    m.specification = p.Var()
+    m.specification.fix(300)
+    if hasattr(engine, "OsmoticPressureStatus"):
+        caloric, mechanical = "speed_of_sound", "compressibility_factor"
+    else:  # Historical wheel exposes only the original rows.
+        caloric, mechanical = "molar_enthalpy", "density"
+    key = (mechanical, None)
+    outputs = {(caloric, None): m.specification, key: None}
+    m.b = EpcsaftBlock(
+        model=model, phase="vapor", state={"temperature": 250, "pressure": m.P},
+        composition={"methane": 0.3, "ethane": 0.7}, basis="mol/s",
+        outputs=outputs if refusal_first else dict(reversed(outputs.items())),
+    )
+    for pressure in (1e6, 5e5):
+        m.P.set_value(pressure)
+        with pytest.raises(RuntimeError, match="(?i)missing_?thermochemistry"):
+            m.b.initialize()
+        state = model.state(250, P=pressure, x=[0.3, 0.7], phase="vapor", derived_properties=True)
+        expected = state.molar_density if mechanical == "density" else state.compressibility_factor
+        assert p.value(m.b.outputs[key]) == pytest.approx(expected, rel=1e-10)
+        for obj in (m.b.outputs[key], m.b.output_constraints[key]):
+            assert iscale.get_scaling_factor(obj) == pytest.approx(1 / expected, rel=1e-10)
+        assert m.specification.fixed and m.specification.value == 300 and m.specification.stale

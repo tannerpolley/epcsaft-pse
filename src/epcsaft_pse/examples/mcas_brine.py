@@ -1,4 +1,9 @@
-"""S8a. Properties of an isothermal MCAS concentrate after pure-water removal."""
+"""S8a. Properties of an isothermal MCAS concentrate after pure-water removal.
+
+The block returns the constant-volume osmotic pressure
+approximation in Pa using the pure-water molar volume at 298.15 K
+and 1 bar. The printed summary converts Pa to bar.
+"""
 
 import csv
 from dataclasses import dataclass
@@ -81,8 +86,13 @@ def main() -> BrineResult:
         model=mixture,
         mode="property",
         species=SPECIES,
+        solvent="H2O",
         counter_ion="Cl_-",
-        outputs={(name, None): None for name in ("osmotic_pressure", "water_activity", "density")},
+        outputs={
+            ("osmotic_pressure_constant_volume", None): None,
+            ("water_activity", None): None,
+            ("density", None): None,
+        },
     )
     fs.brine.initialize()
     solution = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-12).solve(m)
@@ -101,7 +111,8 @@ if __name__ == "__main__":
     result = main()
     outputs = result.model.fs.brine.outputs
     print(
-        f"{result.termination}, 4 mol/kg NaCl, osmotic pressure {outputs['osmotic_pressure', None]() / 1e5:.5f} bar, "
+        f"{result.termination}, 4 mol/kg NaCl, constant-volume osmotic pressure "
+        f"{outputs['osmotic_pressure_constant_volume', None]() / 1e5:.5f} bar, "
         f"water activity {outputs['water_activity', None]():.8f}, molar density {outputs['density', None]():.3f} mol/m³"
     )
     print(f"Hamer–Wu mean absolute relative deviation through 2 mol/kg: {result.aard_through_2:.3%}")

@@ -69,7 +69,11 @@ def test_species_phase_charges_and_native_replay(run: crystal.CrystallizerResult
     assert audit["charge"]["status"] == "passed" and audit["cold"]["status"] == "same"
     stability = audit["stability"]
     if stability["status"] != "none found (not a certificate)":
-        assert stability == {"status": "refused", "message": "stability trials are not admitted with solids"}
+        assert stability["status"] == "refused"
+        assert stability["message"] in {
+            "stability trials are not admitted with solids",
+            "stability testing requires a nonideal fluid declaration without solids",
+        }
 
 
 def test_flowsheet_owned_onset(run: crystal.CrystallizerResult) -> None:
