@@ -23,7 +23,7 @@ on:
         default: ""
     secrets:
       ENGINE_CANDIDATE_TOKEN:
-        description: Optional read-only token for tannerpolley/epcsaft (Actions:read, Contents:read) for candidate runs and dry-run draft releases
+        description: Prefer Actions:read on tannerpolley/epcsaft for run IDs. Draft tags need a push-authorized identity with Contents:write.
         required: false
   workflow_dispatch:
     inputs:
@@ -251,12 +251,12 @@ jobs:
             unset CANDIDATE_TOKEN DEFAULT_GH_TOKEN
             gh run download "$ENGINE_RUN_ID" --repo tannerpolley/epcsaft --name release-assets --dir candidate
           else
-            if [[ -n "$CANDIDATE_TOKEN" ]]; then
-              export GH_TOKEN="$CANDIDATE_TOKEN"
-            elif [[ "$ENGINE_TAG" == v* ]]; then
+            if [[ "$ENGINE_TAG" == v* ]]; then
               export GH_TOKEN="$DEFAULT_GH_TOKEN"
+            elif [[ "$ENGINE_TAG" == dry-run-v* && -n "$CANDIDATE_TOKEN" ]]; then
+              export GH_TOKEN="$CANDIDATE_TOKEN"
             else
-              echo "::error::Draft or dry-run tag '$ENGINE_TAG' requires secret ENGINE_CANDIDATE_TOKEN with read-only Contents access to tannerpolley/epcsaft" >&2
+              echo "::error::Use a published v* tag or engine_run_id with Actions:read. A dry-run-v* draft needs ENGINE_CANDIDATE_TOKEN with push access (Contents:write) to tannerpolley/epcsaft" >&2
               exit 1
             fi
             unset CANDIDATE_TOKEN DEFAULT_GH_TOKEN
@@ -268,7 +268,7 @@ jobs:
               GH_TOKEN="" uv run --no-project --python "$TARGET_PYTHON" python scripts/engine_pin.py \
                 resolve --manifest candidate/wheels.json --python "$TARGET_PYTHON" --platform "$TARGET_PLATFORM" |
                 GH_TOKEN="" uv run --no-project --python "$TARGET_PYTHON" python -c \
-                  'import json, sys; print(json.load(sys.stdin)["wheels"][0]["wheel"])'
+                  'import json, sys; sys.stdout.write(json.load(sys.stdin)["wheels"][0]["wheel"])'
             )
             gh release download "$ENGINE_TAG" --repo tannerpolley/epcsaft --dir candidate \
               --pattern "$target_wheel" --pattern "$target_wheel.sha256"
@@ -365,7 +365,7 @@ jobs:
             expected_sha=$(
               python scripts/engine_pin.py verify-conda "local-channel/$TARGET_PLATFORM" \
                 --platform "$TARGET_PLATFORM" --python "$TARGET_PYTHON" |
-                python -c 'import json, sys; print(json.load(sys.stdin)["sha256"])'
+                python -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["sha256"])'
             )
             echo "EXPECTED_CONDA_SHA=$expected_sha" >> "$GITHUB_ENV"
           fi
@@ -382,7 +382,7 @@ jobs:
           if [[ -n "$CONDA_RUN_ID" ]]; then
             conda create --yes --override-channels -c conda-forge -n conda-index-tool python=3.12 conda-index
             conda run -n conda-index-tool python -m conda_index local-channel
-            channel_uri=$(python -c 'from pathlib import Path; print(Path("local-channel").resolve().as_uri())')
+            channel_uri=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path("local-channel").resolve().as_uri())')
             conda install -n epcsaft-conda-joint --yes --override-channels -c "$channel_uri" -c conda-forge \
               "python=${TARGET_PYTHON}.*" "epcsaft>=0.2.2,<0.3" pip
           else

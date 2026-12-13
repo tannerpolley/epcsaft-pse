@@ -600,13 +600,19 @@ clean-environment joint installs (`pip check`, installed provenance, native ASL
 `fgh=2` evaluation, and `EpcsaftBlock` initialization and audit). Routine CI
 runs the `0.2.2` wheel floor across CPython 3.12, 3.13 and 3.14 alongside the
 released (`2.13.0`) and pinned (`ebea0f54`) IDAES full-dependency jobs and
-`optional-extras`. When candidate or release Engine artifacts are supplied via
-`workflow_dispatch` or `workflow_call` (using a least-privilege read-only
-`ENGINE_CANDIDATE_TOKEN` for cross-repository Actions `release-assets` /
-`conda-packages-*` runs or `dry-run-v*` draft releases), `candidate-wheels`
-checks all 15 `epcsaft[idaes]` + `epcsaft-pse` pairs (CPython 3.12–3.14 × five
-wheel platforms) and `candidate-conda` checks all four Conda platforms
-(`linux-64`, `win-64`, `osx-arm64`, `osx-64`) with the Conda Engine retained.
+`optional-extras`. For candidate or release checks, use `workflow_dispatch` or
+`workflow_call`. The `candidate-wheels` job checks all 15 `epcsaft[idaes]` +
+`epcsaft-pse` pairs (CPython 3.12–3.14 × five wheel platforms). The
+`candidate-conda` job retains the Conda Engine on `linux-64`, `win-64`,
+`osx-arm64` and `osx-64`.
+
+For dry runs, prefer `engine_run_id` and `conda_run_id` with
+`ENGINE_CANDIDATE_TOKEN` scoped to **Actions read** on `tannerpolley/epcsaft`.
+This downloads `release-assets` and `conda-packages-*` without write access.
+A published `v*` tag uses the workflow token. To fetch a `dry-run-v*` draft
+by `engine_tag`, [GitHub requires push access](https://docs.github.com/en/rest/releases/releases#list-releases).
+Use that route only with a push-authorized identity and **Contents write**
+on the Engine repository.
 
 The full-dependency job also runs on the pinned phase-routing IDAES
 (`uv pip install --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@ebea0f5442c8339d2732a30cf125d43329e43f08"`).
