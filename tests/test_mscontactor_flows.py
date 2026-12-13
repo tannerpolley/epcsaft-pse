@@ -901,10 +901,17 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
             identity_component=D1[0],
         )
 
-    # 8. P8 boundary: energy=True refuses VL stages and mass-flow stages while preserving #5 nonreactive LL energy.
-    with pytest.raises(ValueError, match="Declare two liquid phases"):
+    # 8. P8 energy boundary: deferred S4c-2 reactive LL, missing mass-basis species mass, and missing VL thermochemistry.
+    seeded_nacl = make_nacl_unit(flow_basis=MaterialFlowBasis.molar)
+    for s, comp_flows in (("liquid", {"water": 8.0, "sodium-cation": 0.3, "chloride-anion": 0.3}), ("vapor", {"water": 2.0})):
+        st_in = getattr(seeded_nacl, s + "_inlet_state")[0]
+        st_in.temperature.fix(298.15)
+        st_in.pressure.fix(2800.0)
+        for k, v in comp_flows.items():
+            st_in.flow[k].fix(v)
+    with pytest.raises(RuntimeError, match="missing_thermochemistry"):
         adapt_mscontactor(
-            make_nacl_unit(flow_basis=MaterialFlowBasis.molar),
+            seeded_nacl,
             model=nacl_model,
             problem=nacl_prob,
             temperature=298.15,
@@ -912,11 +919,21 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
             counter_ion="chloride-anion",
             energy=True,
         )
-    with pytest.raises(ValueError, match="molar stream flows only"):
+    with pytest.raises(ValueError, match="Missing molar mass for sodium-cation"):
+        adapt_mscontactor(
+            make_nacl_unit(flow_basis=MaterialFlowBasis.mass),
+            model=nacl_model,
+            problem=nacl_prob,
+            temperature=298.15,
+            identity_component="sodium-cation",
+            counter_ion="chloride-anion",
+            energy=True,
+        )
+    with pytest.raises(ValueError, match=r"nonreactive stages only.*S4c-2"):
         adapt_mscontactor(
             m_mismatch.fs.unit,
             model=rxn_case.model,
-            problem=replace(rxn_case.problem, reactions=[]),
+            problem=rxn_case.problem,
             temperature=T,
             counter_ion=D1[3],
             identity_component=D1[0],

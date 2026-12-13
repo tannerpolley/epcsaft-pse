@@ -19,7 +19,12 @@ from pyomo.util.check_units import check_units_equivalent  # type: ignore[import
 
 from ..block import EpcsaftBlockData
 from ..equilibrium import AMOUNT_RTOL, OutputKey
-from .energy import close_energy_balance, free_stage_temperature, system_enthalpy_output
+from .energy import (
+    close_stage_energy_balances,
+    free_stage_temperature,
+    precheck_energy_inlets,
+    system_enthalpy_output,
+)
 from .flows import from_molar_amount, stage_flows, to_molar_flow
 from .imposed_rows import Pair
 
@@ -162,6 +167,7 @@ def assemble_stages(
     model: Mixture,
     problem: eq.Problem,
     streams: tuple[str, str],
+    canonical_streams: tuple[str, str],
     pressure_owner: str | None,
     native_phase: Mapping[str, str],
     names: dict[str, str],
@@ -178,8 +184,8 @@ def assemble_stages(
     """Build and initialize the stage Block in the pressure-owning stream flow order."""
     p_stream = pressure_owner if pressure_owner is not None else streams[0]
     other_p_stream = streams[1] if p_stream == streams[0] else streams[0]
-    t_stream = "aqueous" if energy and "aqueous" in streams else streams[0]
-    other_t_stream = streams[1] if t_stream == streams[0] else streams[0]
+    t_stream = canonical_streams[0] if energy else streams[0]
+    other_t_stream = canonical_streams[1] if energy else streams[1]
     p_config = unit.config.streams[p_stream]
 
     time = unit.flowsheet().time
@@ -187,13 +193,28 @@ def assemble_stages(
     order = list(unit.elements)
     if p_config.flow_direction == FlowDirection.backward:
         order.reverse()
-    for t, e in product(time, order):
+    stage_order = list(product(time, order))
+    states_by_stage: dict[tuple[Any, Any], dict[str, tuple[Any, Any, Any]]] = {
+        (t, e): {s: _get_state_blocks(unit, t, e, s) for s in streams} for t, e in stage_order
+    }
+    if energy:
+        precheck_energy_inlets(
+            stage_order,
+            states_by_stage,
+            phases=phases,
+            names=names,
+            molar_masses=molar_masses,
+        )
+    stage_pressure_exprs: dict[tuple[Any, Any], Any] = {}
+    upstream_p_expr: dict[Any, Any] = {}
+
+    for t, e in stage_order:
         stage = stages[t, e]
-        states = {s: _get_state_blocks(unit, t, e, s) for s in streams}
+        states = states_by_stage[t, e]
         t_out = states[t_stream][1]
         other_t_out = states[other_t_stream][1]
         if energy:
-            stage_t = free_stage_temperature(t_out)
+            stage_t = free_stage_temperature(t_out, other_t_out)
             guess = _stage_specification(temperature, t, e, u.K)
             stage_t.set_value(value(u.convert(guess, u.get_units(stage_t))))
         else:
@@ -206,18 +227,30 @@ def assemble_stages(
         if energy:
             _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", stage_t)
 
-        p_in, p_out, _ = states[p_stream]
+        p_in, p_out, p_side = states[p_stream]
         other_p_out = states[other_p_stream][1]
         if pressure_owner is not None:
             inlet_p = p_in.pressure
+            p_chain = upstream_p_expr.get(t, p_in.pressure)
             if p_config.has_pressure_change:
                 dp = getattr(unit, p_stream + "_deltaP")[t, e]
                 inlet_p = inlet_p + u.convert(dp, u.get_units(inlet_p))
+                p_chain = p_chain + u.convert(dp, u.get_units(p_chain))
+            upstream_p_expr[t] = p_chain
+            stage_pressure_exprs[t, e] = p_chain
             p_out.pressure.set_value(u.convert(inlet_p, u.get_units(p_out.pressure)))
+            if (
+                p_side is not None
+                and getattr(p_side, "pressure", None) is not None
+                and p_side.pressure.is_variable_type()
+                and not p_side.pressure.fixed
+            ):
+                p_side.pressure.set_value(u.convert(inlet_p, u.get_units(p_side.pressure)))
             stage_p = p_out.pressure
             _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
         else:
             p_spec = _stage_specification(pressure, t, e, u.Pa)
+            stage_pressure_exprs[t, e] = p_spec
             if getattr(p_out, "pressure", None) is None and getattr(other_p_out, "pressure", None) is not None:
                 stage_p = _bind_stage_state(stage, "pressure_specification", other_p_out, "pressure", p_spec)
             else:
@@ -250,8 +283,21 @@ def assemble_stages(
             **options,
         )
         stage.equilibrium.initialize()
-        if energy:
-            close_energy_balance(
-                stage, states, phases=phases, model=model, names=names, counter_ion=counter_ion, options=options
-            )
+
+    if energy:
+        close_stage_energy_balances(
+            stages,
+            stage_order,
+            states_by_stage,
+            pressure_owner=pressure_owner,
+            stage_pressure_exprs=stage_pressure_exprs,
+            native_phase=native_phase,
+            phases=phases,
+            model=model,
+            problem=problem,
+            names=names,
+            molar_masses=molar_masses,
+            counter_ion=counter_ion,
+            options=options,
+        )
     return stages

@@ -5,8 +5,10 @@ material-flow terms. Mass flows convert to the Engine's one-second molar batch u
 declared physical species molar masses (kg/mol) and project back to port units at
 stage outlets.
 
-With ``energy=True`` each nonreactive two-liquid molar stage temperature is free and
-closes one energy balance on the Engine's single enthalpy basis (S4c-1).
+With ``energy=True`` each nonreactive LL/VL or reactive VL stage (molar or mass flow
+basis) frees its stage temperature and closes ``Σ H_in + heat_duty == system_enthalpy``
+once on the Engine's single ``SystemEnthalpy`` basis. Reactive two-liquid stage energy
+(S4c-2) remains deferred.
 """
 
 from collections.abc import Mapping, Sequence
@@ -15,7 +17,11 @@ from typing import Any
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 
-from ._contactor.energy import _inlet_enthalpy, require_nonreactive
+from ._contactor.energy import (
+    _inlet_enthalpy,
+    admit_energy_phases,
+    check_reactive_inlets,
+)
 from ._contactor.flows import admit_flow_basis, resolve_molar_masses
 from ._contactor.imposed_rows import (
     Pair,
@@ -30,7 +36,6 @@ from ._contactor.streams import (
     admit_phases,
     admit_unit,
     fluid_phases,
-    two_liquid_phases,
 )
 
 __all__ = [
@@ -40,6 +45,7 @@ __all__ = [
     "_imposed_rows",
     "_inlet_enthalpy",
     "adapt_mscontactor",
+    "check_reactive_inlets",
     "mscontactor_reactions",
 ]
 
@@ -72,9 +78,10 @@ def adapt_mscontactor(
     both streams. Mass-flow streams map kg/s ↔ mol/s through declared physical species molar
     masses (stream ``mw_comp``, ``molar_masses``, or Engine parameters in kg/mol).
 
-    With ``energy=True`` (currently nonreactive two-liquid molar stages; reactive and VL
-    stage energy belong to P8), the stage temperature is free and ``stage.heat_duty`` (W) is
-    fixed at 0 (adiabatic), preserving Engine G1 zero-support refusals.
+    With ``energy=True`` (nonreactive LL/VL and reactive VL stages in molar or mass flow
+    bases; reactive two-liquid S4c-2 remains deferred), the stage temperature is free and
+    ``stage.heat_duty`` (W) is fixed at 0 (adiabatic), closing one ``SystemEnthalpy``
+    balance per stage while preserving Engine G1 zero-support refusals.
     """
     if other := options.keys() - {
         "derivatives",
@@ -89,11 +96,7 @@ def adapt_mscontactor(
     unit, stream_pair = admit_unit(unit, aqueous, organic, streams=streams)
     admit_flow_basis(unit, energy=energy)
     require_unstaged(unit)
-    if energy:
-        require_nonreactive(problem)
-        declared_phases = two_liquid_phases(problem)
-    else:
-        declared_phases = fluid_phases(problem)
+    declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
     native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
         model=model,
@@ -121,6 +124,7 @@ def adapt_mscontactor(
         model=model,
         problem=problem,
         streams=stream_pair,
+        canonical_streams=canonical_streams,
         pressure_owner=pressure_owner,
         native_phase=native_phase,
         names=names,
