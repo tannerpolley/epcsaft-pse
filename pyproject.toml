@@ -7,13 +7,13 @@ name = "epcsaft-pse"
 version = "0.3.0"
 description = "Process systems engineering interfaces for the ePC-SAFT Engine"
 readme = "README.md"
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.12,<3.15"
 license = "BSD-3-Clause"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "epcsaft>=0.2.2,<0.3",
-    "idaes-pse>=2.13",
-    "pyomo>=6.10.1",
+    "idaes-pse>=2.13,<3",
+    "pyomo>=6.10.1,<7",
 ]
 
 [project.optional-dependencies]
@@ -24,11 +24,7 @@ watertap = ["watertap==1.8.0"]
 [dependency-groups]
 dev = ["epcsaft-pse[prommis,reaktoro,watertap]", "mypy", "pytest", "ruff"]
 
-[tool.uv]
-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
-
 [tool.uv.sources]
-epcsaft = { path = "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl" }
 prommis = { git = "https://github.com/prommis/prommis.git", rev = "68c88dba2b03b39357995b5c53d04337be66a6bd" }
 
 [tool.hatch.build.targets.sdist]
@@ -36,3 +32,6 @@ exclude = ["/tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src/epcsaft_pse/examples/tests"]
+
+[tool.mypy]
+mypy_path = ["src", "scripts"]

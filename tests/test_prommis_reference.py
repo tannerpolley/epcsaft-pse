@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,11 @@ from epcsaft.examples.li_bicarbonate.model import case
 from epcsaft.idaes import asl_library
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = json.loads((ROOT / "engine-pin.json").read_text(encoding="utf-8"))
+sys.path.insert(0, str(ROOT / "scripts"))
+import engine_pin
+
+PIN = engine_pin.load_pin(ROOT / "engine-pin.json", ROOT / "pyproject.toml")
+REPLAY = PIN["historical_replay"]
 REF = json.loads(
     (ROOT / "tests/data/prommis_a2d8904_reference.json").read_text(encoding="utf-8")
 )
@@ -115,20 +120,37 @@ def _walk_paired_numbers(
 
 def _check_provenance(ref: dict[str, Any]) -> None:
     engine_022 = ref["engines"]["0.2.2"]
-    assert epcsaft.__version__ == engine_022["version"]
+    assert engine_pin.engine_version_compatible(epcsaft.__version__, ROOT / "pyproject.toml")
     assert (
+        engine_022["version"],
         engine_022["tag"],
         engine_022["commit"],
         engine_022["wheel"],
         engine_022["wheel_sha256"],
+        engine_022["asl_library_sha256"],
     ) == (
-        PIN["tag"],
-        PIN["commit"],
-        PIN["filename"],
-        PIN["sha256"],
+        REPLAY["version"],
+        REPLAY["tag"],
+        REPLAY["commit"],
+        REPLAY["wheel"],
+        REPLAY["sha256"],
+        REPLAY["asl_library_sha256"],
     )
-    installed_asl_sha256 = hashlib.sha256(asl_library().read_bytes()).hexdigest()
-    assert engine_022["asl_library_sha256"] == installed_asl_sha256
+    asl_path = asl_library()
+    assert asl_path.is_file()
+    origin, origin_sha256 = epcsaft.provenance()
+    wheels_022 = PIN["releases"]["0.2.2"]["wheels"]
+    is_historical_022_wheel = (
+        isinstance(origin, Path)
+        and any(row["sha256"] == origin_sha256 for row in wheels_022.values())
+    ) or (
+        origin == "installed:0.2.2"
+        and sys.platform.startswith("linux")
+        and asl_path.name == "libepcsaft_asl.so"
+    )
+    if is_historical_022_wheel:
+        installed_asl_sha256 = hashlib.sha256(asl_path.read_bytes()).hexdigest()
+        assert engine_022["asl_library_sha256"] == installed_asl_sha256
     assert ref["engines"]["0.2.1"]["asl_library_sha256"] == ENGINE_0_2_1_ASL_SHA256
     assert ref["prommis"]["commit"] == PROMMIS_COMMIT
     assert ref["prommis"]["carbonation_fit"]["sha256"] == CARBONATION_FIT_SHA256
