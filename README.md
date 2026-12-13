@@ -367,24 +367,36 @@ supported yet.
 
 ## Coupled cyipopt solves
 
-Install the `reaktoro` extra and the native cyipopt dependencies for coupled
-solves. The `watertap` extra installs WaterTAP for its property-package examples.
+Install native `cyipopt` and the PyNumero ASL library (`idaes get-extensions`) for
+coupled solves. Engine-only and generic `ExternalGreyBoxBlock` models run directly
+through Pyomo and PyNumero without Reaktoro. Install the `reaktoro` extra
+(`epcsaft-pse[reaktoro]`) only for hybrid models with active Reaktoro blocks or
+when passing `reaktoro=True`; requesting it without the extra raises
+`ModuleNotFoundError`. The `watertap` extra installs WaterTAP for its
+property-package examples.
+
 Call `get_coupled_cyipopt_solver(m).solve(m)` after initializing the blocks.
-Import the helper from `epcsaft_pse`. It accepts the solver options of
-reaktoro-pse’s `get_cyipopt_watertap_solver`, with a default tolerance of
-1e-8. It preserves positive ion bounds and disables Ipopt’s acceptable-level
-termination. Its solve first runs the read-only check_activity_reference(m) and
-check_enthalpy_consumers(m), and afterwards the read-only check_saturation_branch(m).
+Import the helper from `epcsaft_pse`. It accepts `max_iter`, `linear_solver`,
+`limited_memory`, `solver_options`, `scalar_type`, `dual_inf_tol`,
+`constr_viol_tol`, `tol`, `pivtol`, `pivtolmax` and keyword `reaktoro`, with a
+default tolerance of 1e-8. It preserves positive ion bounds, disables Ipopt’s
+acceptable-level termination, forwards full or partial Pyomo `scaling_factor`
+suffixes to cyipopt `user-scaling`, and registers the Engine ASL library alongside
+existing libraries. Its solve first runs the read-only
+`check_activity_reference(m)` and `check_enthalpy_consumers(m)`, and afterwards
+the read-only `check_saturation_branch(m)`.
 
 Use the same derivative order for every active EpcsaftBlock. The helper selects
 exact Hessians for `derivatives="exact"` and limited-memory for
 `derivatives="first_order"`. A grey box without a Hessian requires first-order
 blocks. By default, reaktoro-pse 0.4.0 supplies an L-BFGS Hessian approximation
-that can run alongside exact Engine Hessians. Pyomo uses its standard NLP
-interface for coupled solves, without equilibrium derivative deferral.
-The helper registers the Engine
-ASL library alongside existing libraries. Install the PyNumero ASL library
-with `idaes get-extensions` if needed.
+that can run alongside exact Engine Hessians. For exact equilibrium NL models
+without active grey boxes, the solver passes `epcsaft.pynumero.EquilibriumPyomoNLP`
+to Pyomo’s `CyIpoptNLP` interface so objective/constraint values and Jacobians use
+separate value and first-order ASL readers while the exact Lagrangian Hessian is
+evaluated at the current point only when requested (`CyIpoptNLP` probes Jacobian
+and Hessian sparsity once at initialization). Non-equilibrium, first-order and
+grey-box models retain `PyomoNLP` and `PyomoNLPWithGreyBoxBlocks`.
 
 ## Runnable examples
 
