@@ -13,7 +13,7 @@ def run() -> brine.BrineResult:
     return brine.main()
 
 
-def test_concentrate_and_native_replay(run: brine.BrineResult) -> None:
+def test_concentrate_and_constant_volume_pressure_pa(run: brine.BrineResult) -> None:
     assert run.termination == "optimal"
     fs = run.model.fs
     state = fs.stream["brine"]
@@ -22,13 +22,14 @@ def test_concentrate_and_native_replay(run: brine.BrineResult) -> None:
     x = [v / sum(n) for v in n]
     assert n[1] / (n[0] * mixture.parameters.molar_masses[0]) == pytest.approx(4, rel=1e-10)
     t, p = state.temperature(), state.pressure()
+    assert (t, p) == (298.15, 1e5)
     pure = (1, 0, 0)
     activity = mixture.reference(t, p, solvent_fractions=pure).solvent_activity(x=x).solvent_activity
     water_density = mixture.state(t, P=p, x=pure, phase="liquid").molar_density
     replay = {
         "density": mixture.state(t, P=p, x=x, phase="liquid").molar_density,
         "water_activity": activity,
-        "osmotic_pressure": -engine.GAS_CONSTANT_J_PER_MOL_K * t * water_density * log(activity),
+        "osmotic_pressure_constant_volume": -engine.GAS_CONSTANT_J_PER_MOL_K * t * water_density * log(activity),
     }
     observed = {key: v() for (key, _), v in fs.brine.outputs.items()}
     assert observed == pytest.approx(replay, rel=1e-10, abs=0)
@@ -36,7 +37,7 @@ def test_concentrate_and_native_replay(run: brine.BrineResult) -> None:
         {
             "density": 57712.195439,
             "water_activity": 0.84523137713,
-            "osmotic_pressure": 23067939.4748,
+            "osmotic_pressure_constant_volume": 23067939.4748,
         },
         rel=1e-10,
         abs=0,

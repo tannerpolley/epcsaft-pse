@@ -1,7 +1,8 @@
 """Concentrate neutral brine and dose HCl to keep calcite at or below saturation.
 
 Reaktoro speciates the concentrate at the feed pH before dosing. The
-held-2014-strategy2 v2 osmotic-pressure record uses only water and NaCl,
+objective uses the constant-volume osmotic pressure approximation in bar
+at 298.15 K and 1 bar. The held-2014-strategy2 v2 record uses water and NaCl,
 with chloride equal to sodium. It omits the Ca²⁺, HCO₃⁻ and HCl traces.
 The dimensionless objective weights are illustrative and carry no real-plant claim.
 """
@@ -67,18 +68,21 @@ def _coupled_model(recovery: float, derivatives: str) -> Any:
         return m.concentrate[species] + m.product[species] == FEED[species] * FLOW
 
     mixture = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", NACL)]))
-    m.osmotic_pressure = p.Var(initialize=80, units=u.bar)
+    m.osmotic_pressure_constant_volume = p.Var(initialize=80, units=u.bar)
     m.brine = EpcsaftBlock(
         model=mixture,
         state={"temperature": m.temperature, "pressure": m.pressure},
         composition=m.concentrate,
         species={"H2O": NACL[0], "Na": NACL[1], "Cl": NACL[2]},
+        solvent="H2O",
         counter_ion="Cl",
         derivatives=derivatives,
-        outputs={("osmotic_pressure", None): m.osmotic_pressure},
+        outputs={("osmotic_pressure_constant_volume", None): m.osmotic_pressure_constant_volume},
     )
     m.objective = p.Objective(
-        expr=-m.recovery + 0.5 * m.recovery * m.osmotic_pressure / (100 * u.bar) + 100 * m.acid / FLOW
+        expr=-m.recovery
+        + 0.5 * m.recovery * m.osmotic_pressure_constant_volume / (100 * u.bar)
+        + 100 * m.acid / FLOW
     )
     # Normalize split rows by feed flows and the HCl dose by 0.001 mol/s.
     for species, amount in FEED.items():
@@ -113,7 +117,7 @@ class HybridBrineResult:
     hessian_approximation: str
     recovery: float
     acid_mol_s: float
-    osmotic_pressure_bar: float
+    osmotic_pressure_constant_volume_bar: float
     objective: float
     calcite_scaling_tendency: float
     pH: float
@@ -157,7 +161,7 @@ def main(initial_recovery: float = 0.3, derivatives: str = "exact") -> HybridBri
         hessian_approximation=solver.options.get("hessian_approximation", "exact"),
         recovery=p.value(m.recovery),
         acid_mol_s=acid,
-        osmotic_pressure_bar=p.value(m.osmotic_pressure),
+        osmotic_pressure_constant_volume_bar=p.value(m.osmotic_pressure_constant_volume),
         objective=p.value(m.objective),
         calcite_scaling_tendency=p.value(m.chemistry.outputs[CALCITE]),
         pH=p.value(m.chemistry.outputs[PH]),
@@ -181,7 +185,8 @@ if __name__ == "__main__":
     result = main()
     print(
         f"{result.termination}, recovery {result.recovery:.8f}, HCl {result.acid_mol_s:.9f} mol/s, "
-        f"osmotic pressure {result.osmotic_pressure_bar:.6f} bar, objective {result.objective:.9f}, "
+        f"constant-volume osmotic pressure {result.osmotic_pressure_constant_volume_bar:.6f} bar, "
+        f"objective {result.objective:.9f}, "
         f"calcite tendency {result.calcite_scaling_tendency:.9f}, pH {result.pH:.6f}"
     )
     print("Fixed-pH speciation adjustments (mol/s)", result.speciation_adjustment_mol_s)
