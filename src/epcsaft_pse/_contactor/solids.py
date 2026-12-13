@@ -50,13 +50,15 @@ def preserve_initialization(unit: Any, solids: Sequence[eq.Solid]) -> Iterator[N
     if not solids:
         yield
         return
-    saved = [(v, v.value, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(Var)]
+    saved = [(v, v.value, v.stale, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(Var)]
     unscaled = [b for b in unit.block_data_objects() if b.component("scaling_factor") is None]
     try:
         yield
     except Exception:
-        for var, initial, scale in saved:
+        for var, initial, stale, scale in saved:
+            var.stale = True
             var.set_value(initial, skip_validation=True)
+            var.stale = stale
             if scale is None:
                 iscale.unset_scaling_factor(var)
         for b in unscaled:

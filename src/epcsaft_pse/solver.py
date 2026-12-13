@@ -35,7 +35,6 @@ from pyomo.core.expr.visitor import (  # type: ignore[import-untyped]
 from pyomo.opt import SolverResults, TerminationCondition  # type: ignore[import-untyped]
 from pyomo.opt.results.solution import Solution  # type: ignore[import-untyped]
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
-from pyomo.util.subsystems import TemporarySubsystemManager  # type: ignore[import-untyped]
 
 from ._contactor.energy import check_reactive_inlets
 from ._contactor.solids import check_solid_branches
@@ -332,14 +331,22 @@ def get_coupled_cyipopt_solver(
         if len(results.solution):
             symbols = blk.solutions.symbol_map[results._smap_id]
             primals = [(symbols.getObject(k), v["Value"]) for k, v in results.solution[0].variable.items()]
-        with TemporarySubsystemManager(to_reset=[var for var, _ in primals]):
+        saved = [(var, var.value, var.stale) for var, _ in primals]
+        try:
             for var, val in primals:
+                # Updating a current variable can mark every other Pyomo variable stale.
+                var.stale = True
                 var.set_value(val, skip_validation=True)
             check_saturation_branch(blk)
             check_solid_branches(blk)
             for b in blk.block_data_objects(active=True):
                 if isinstance(b, EpcsaftBlockData) and b.config.warm_start:
                     b.last_audit = b.audit()
+        finally:
+            for var, initial, stale in saved:
+                var.stale = True
+                var.set_value(initial, skip_validation=True)
+                var.stale = stale
         return result
 
     solver.solve = checked_solve

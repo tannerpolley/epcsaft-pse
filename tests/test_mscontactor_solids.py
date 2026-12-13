@@ -206,7 +206,7 @@ def test_scaled_formula_balance_and_construction_package(mass: bool, package: bo
 def _snapshot(unit: Any) -> Any:
     return (
         [(c.name, id(c.expr)) for c in unit.component_data_objects(p.Constraint)],
-        [(v.name, v.value, v.fixed, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(p.Var)],
+        [(v.name, v.value, v.fixed, v.stale, iscale.get_scaling_factor(v)) for v in unit.component_data_objects(p.Var)],
         tuple(unit.component_map()),
     )
 
@@ -256,6 +256,7 @@ def test_admission_before_native_or_mutation(monkeypatch: pytest.MonkeyPatch) ->
 def test_refusals_preserve_both_native_messages_and_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     m, cfg = _case(7)
     unit = m.fs.unit
+    unit.gas[0, 1].flow[GAS].stale = True
     before = _snapshot(unit)
     with pytest.raises(ValueError, match=r"Solid-free: phase V vanished.*Free solid: phase V vanished"):
         adapt_mscontactor(unit, **cfg)
@@ -309,6 +310,7 @@ def test_moved_feeds_and_read_only_replay(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(eq, "solve_equilibrium", no_suppressed)
     solver = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-12)
+    unit.gas[0, 1].flow[GAS].stale = True
     before = _snapshot(unit)
     with pytest.raises(SaturationBranchError, match=r"index 3\.2486"):
         solver.solve(m, return_nlp=True, load_solutions=False)
@@ -319,7 +321,13 @@ def test_moved_feeds_and_read_only_replay(monkeypatch: pytest.MonkeyPatch) -> No
     m, cfg = _case(4)
     unit = m.fs.unit
     adapter = adapt_mscontactor(unit, **cfg)
+    _solve_coupled(m)
     _move(unit, 6)
+    unit.gas[0, 1].flow[GAS].set_value(1.2)
+    before = _snapshot(unit)
+    result, _ = get_coupled_cyipopt_solver(m).solve(m, return_nlp=True, load_solutions=False)
+    assert result.solver.termination_condition == p.TerminationCondition.optimal
+    assert _snapshot(unit) == before
     monkeypatch.setattr(eq, "solve_equilibrium", no_suppressed)
     _solve_coupled(m)
     _parity(m, cfg, 6)
