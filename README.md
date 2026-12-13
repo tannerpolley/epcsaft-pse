@@ -289,10 +289,12 @@ PrOMMiS `Precipitator` linked to an equilibrium state.
 
 ## MSContactor equilibrium stages
 
-Use two steady-state molar streams with distinct property-package phases and an
-aqueous feed. Disable both energy balances and the organic pressure balance.
-With an aqueous pressure balance, omit the adapter's `pressure` argument and
-specify any pressure change on the contactor. With both pressure balances
+Use two steady-state liquid–liquid or vapor–liquid streams with distinct
+property-package phases on either `MaterialFlowBasis.molar` or
+`MaterialFlowBasis.mass`. Disable both stream energy balances and enable a
+pressure balance on at most one stream (which must carry a feed). When one
+stream owns the stage pressure balance, omit the adapter's `pressure` argument
+and specify any pressure change on the contactor. With both pressure balances
 disabled, supply `pressure` in Pa or with compatible units, as a scalar or indexed
 by `(time, element)`. Set the boundary feeds and initialize the material flows on
 interior and side states before attaching the adapter.
@@ -312,21 +314,30 @@ audits = stages.audit()
 ```
 
 Each element equilibrates one second of incoming material at the specified
-temperature and its aqueous outlet or specified pressure. The adapter binds
-outlet temperature and pressure when the state blocks declare them. It
-sets and scales component-flow variables from native values in one sweep.
-For states that expose derived flow expressions, initialize their underlying
-state variables. The stage equations bind the flow expressions directly.
+temperature and its pressure-owning outlet or specified pressure. Mass-flow
+stages convert `kg/s` and `mol/s` through species molar masses (`mw_comp` on the
+streams, `molar_masses`, or Engine packet values in `kg/mol`). Reactive
+mass-flow stages require those declared molar masses to conserve mass across
+each reaction within `1e-12` of its mass turnover; when a packet stores rounded
+molar masses, supply mass-consistent `molar_masses` or stream `mw_comp`. The
+adapter binds outlet temperature and pressure when the state blocks declare
+them, and sets and scales component-flow variables from native values in one
+sweep. For states that expose derived flow expressions, initialize their
+underlying state variables; the stage equations bind the flow expressions
+directly.
 
-The stream names default to aqueous and organic. Supply engine_phases to map
-them to different Problem phase names, and species to map flowsheet components
-to Engine IDs. Each common species has an imposed organic outlet. Name an
-aqueous key for each all-shared reaction. For a reaction producing an organic-only
-species, its first such product is the default key. With disjoint component
-lists, IDAES needs heterogeneous_reactions at construction. Pass
-mscontactor_reactions(problem, phases=phase_names, species=species), where
-phase_names maps Engine phases to property-package phases. IDAES retains its
-generation variables in that construction. Direct attachment to a contactor
+Stream names identify Engine phases unless mapped by `engine_phases` (or selected
+via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
+Engine IDs. Each shared species defaults its imposed interphase-transfer row to
+the secondary stream. Optional `reaction_keys` maps reaction names to a
+participating flowsheet species or explicit `(stream, component)` pair; when an
+explicit pair claims a shared species' secondary port, transfer shifts to its
+primary port, and omitted reactions select independent participating rows
+automatically. With disjoint component lists, IDAES needs
+`heterogeneous_reactions` at construction. Pass
+`mscontactor_reactions(problem, model=mixture, phases=phase_names, species=species, flow_basis=..., molar_masses=...)`,
+where `phase_names` maps Engine phases to property-package phases. IDAES retains
+its generation variables in that construction. Direct attachment to a contactor
 with common components substitutes those generation terms into its balances.
 
 For PrOMMiS, pass the same generated package as

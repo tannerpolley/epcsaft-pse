@@ -16,7 +16,7 @@ from .flows import component_molar_masses
 from .streams import fluid_phases
 
 type Pair = tuple[str, str]  # Stream name, flowsheet component name
-_REACTION_MASS_RTOL = 1e-4
+_REACTION_MASS_RTOL = 1e-12
 _PIVOT_TOL = 1e-8
 
 
@@ -47,9 +47,11 @@ def mscontactor_reactions(
 
     Pass the result as ``heterogeneous_reactions`` when constructing ``MSContactor``
     (or ``heterogeneous_reaction_package`` for ``SolventExtraction``) if IDAES needs a
-    reaction package at construction. In ``MaterialFlowBasis.mass``, stoichiometric
-    coefficients are dimensionless mass turnover ratios so ``FLOW_MASS`` extents generate
-    mass-consistent species rates.
+    reaction package at construction. In ``MaterialFlowBasis.mass``, declared species molar
+    masses must conserve mass across each reaction within ``1e-12`` of its mass turnover;
+    supply mass-consistent ``molar_masses`` (or stream ``mw_comp``) when packet masses are
+    rounded. Stoichiometric coefficients are dimensionless mass turnover ratios so
+    ``FLOW_MASS`` extents generate mass-consistent species rates.
     """
     if flow_basis not in (MaterialFlowBasis.molar, MaterialFlowBasis.mass):
         raise ValueError(f"Unsupported flow_basis {flow_basis!r}; select MaterialFlowBasis.molar or mass")
@@ -100,12 +102,13 @@ def mscontactor_reactions(
                 raise ValueError(f"Reaction {r!r} species {native!r} is not in any declared phase support")
         scale = 1.0
         if masses is not None:
-            dm = sum(coeff * masses[inverse[native]] for native, coeff in active)
-            turnover = 0.5 * sum(abs(coeff) * masses[inverse[native]] for native, coeff in active)
+            dm = math.fsum(coeff * masses[inverse[native]] for native, coeff in active)
+            turnover = 0.5 * math.fsum(abs(coeff) * masses[inverse[native]] for native, coeff in active)
             if abs(dm) > _REACTION_MASS_RTOL * turnover:
                 raise ValueError(
                     f"Reaction {r!r} stoichiometry does not conserve mass under declared molar masses "
-                    f"(ΔM={dm:g} kg/mol)"
+                    f"(ΔM={dm:g} kg/mol, |ΔM|/turnover={abs(dm) / turnover:.3g} > {_REACTION_MASS_RTOL:g}); "
+                    "supply mass-consistent molar_masses or stream mw_comp"
                 )
             scale = turnover
         for native, coeff in active:
@@ -189,20 +192,13 @@ def _imposed_rows(
         for pair, vec in pivot_rows.items()
     }
 
-    transfer_pairs: list[Pair] = [(secondary, j) for j in order if j in common]
-    used: set[Pair] = set(transfer_pairs)
-    basis: list[np.ndarray] = []
-    for pair in transfer_pairs:
-        nrm, proj = _residual_projection(scaled_rows[pair], basis)
-        if nrm > _PIVOT_TOL:
-            basis.append(proj / nrm)
-
-    chosen: dict[str | int, Pair] = {}
+    explicit_chosen: dict[str | int, Pair] = {}
+    explicit_used: set[Pair] = set()
     for r in reactions:
         if r not in keys:
             continue
         spec = keys[r]
-        if isinstance(spec, tuple) and len(spec) == 2:
+        if isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str) and isinstance(spec[1], str):
             s, j = spec
             if s not in ids or j not in ids[s]:
                 raise ValueError(f"Unknown reaction key {spec!r} for {r!r}")
@@ -214,22 +210,45 @@ def _imposed_rows(
         else:
             raise ValueError(f"Invalid reaction key {spec!r} for {r!r}")
         pair = (s, j)
-        if pair in used:
+        if pair in explicit_used:
             raise ValueError(f"Repeated reaction key {pair}")
-        used.add(pair)
-        chosen[r] = pair
+        explicit_used.add(pair)
+        explicit_chosen[r] = pair
+
+    transfer_pairs: list[Pair] = []
+    for j in order:
+        if j not in common:
+            continue
+        default_pair = (secondary, j)
+        if default_pair not in explicit_used:
+            transfer_pairs.append(default_pair)
+        else:
+            alt_pair = (primary, j)
+            if alt_pair in explicit_used:
+                raise ValueError(
+                    f"Conflicting reaction keys on shared species {j!r}: interphase transfer requires one port"
+                )
+            transfer_pairs.append(alt_pair)
+
+    used: set[Pair] = set(transfer_pairs) | explicit_used
+    basis: list[np.ndarray] = []
+    for pair in transfer_pairs:
         nrm, proj = _residual_projection(scaled_rows[pair], basis)
         if nrm > _PIVOT_TOL:
             basis.append(proj / nrm)
 
-    candidates: list[Pair] = (
-        [(secondary, j) for j in order if j in ids[secondary] and j not in common]
-        + [(primary, j) for j in order if j in ids[primary]]
-    )
+    chosen: dict[str | int, Pair] = dict(explicit_chosen)
+    for r in reactions:
+        if r not in explicit_chosen:
+            continue
+        nrm, proj = _residual_projection(scaled_rows[explicit_chosen[r]], basis)
+        if nrm > _PIVOT_TOL:
+            basis.append(proj / nrm)
+
     for r in reactions:
         if r in chosen:
             continue
-        pool = [pair for pair in candidates if pair not in used]
+        pool = [pair for pair in all_pairs if pair not in used]
         scored: list[tuple[int, float, int, Pair, np.ndarray]] = []
         for idx, pair in enumerate(pool):
             nrm, proj = _residual_projection(scaled_rows[pair], basis)
@@ -249,7 +268,11 @@ def _imposed_rows(
 
     imposed = transfer_pairs + [chosen[r] for r in reactions]
     matrix = np.vstack([raw_rows[pair] for pair in imposed])
-    if imposed and (np.any(col_norms == 0) or np.linalg.matrix_rank(matrix) != len(imposed)):
+    if imposed and (
+        np.any(col_norms == 0)
+        or len(basis) != len(imposed)
+        or np.linalg.matrix_rank(matrix) != len(imposed)
+    ):
         raise ValueError(f"Singular imposed stoichiometric submatrix for {imposed}")
     for r in reactions:
         if r in keys:
@@ -269,13 +292,16 @@ def _compatible_package(
     if existing.reaction_idx != expected.reaction_idx:
         return False
     valid_pairs = {(phases[s], j) for s in streams for j in component_sets[s]}
-    if any((p, j) not in valid_pairs for (_, p, j) in existing.reaction_stoichiometry):
+    if any(
+        r not in expected.reaction_idx or (p, j) not in valid_pairs
+        for (r, p, j) in existing.reaction_stoichiometry
+    ):
         return False
     all_components = set().union(*component_sets.values())
     for r in expected.reaction_idx:
         for j in all_components:
-            got = sum(existing.reaction_stoichiometry.get((r, phases[s], j), 0.0) for s in streams)
-            want = sum(expected.reaction_stoichiometry.get((r, phases[s], j), 0.0) for s in streams)
+            got = math.fsum(existing.reaction_stoichiometry.get((r, phases[s], j), 0.0) for s in streams)
+            want = math.fsum(expected.reaction_stoichiometry.get((r, phases[s], j), 0.0) for s in streams)
             if not math.isclose(got, want, rel_tol=1e-12, abs_tol=0.0):
                 return False
     return True
