@@ -27,7 +27,7 @@ def run(
 def test_four_run_agreement(runs: dict[tuple[str, float], hybrid.HybridBrineResult]) -> None:
     for (mode, _), r in runs.items():
         assert r.hessian_approximation == ("exact" if mode == "exact" else "limited-memory")
-    for name in ("recovery", "acid_mol_s", "objective"):
+    for name in ("recovery", "acid_mol_s", "osmotic_pressure_constant_volume_bar", "objective"):
         values = [getattr(r, name) for r in runs.values()]
         assert max(values) - min(values) <= 1e-8 * min(map(abs, values)), name
 
@@ -36,7 +36,7 @@ def test_optimum(run: hybrid.HybridBrineResult) -> None:
     assert run.termination == "optimal"
     assert run.recovery == pytest.approx(0.418673348227, rel=1e-8, abs=0)
     assert run.acid_mol_s == pytest.approx(0.000775710249904, rel=1e-8, abs=0)
-    assert run.osmotic_pressure_bar == pytest.approx(82.5615865567, rel=1e-8, abs=0)
+    assert run.osmotic_pressure_constant_volume_bar == pytest.approx(82.5615865567, rel=1e-8, abs=0)
     assert run.objective == pytest.approx(-0.168270643844, rel=1e-8, abs=0)
     assert 1 - 1e-8 <= run.calcite_scaling_tendency <= 1
     assert run.pH == pytest.approx(6.86433354851, rel=1e-8, abs=0)
@@ -62,7 +62,7 @@ def test_standalone_reaktoro(run: hybrid.HybridBrineResult) -> None:
     assert run.pH == pytest.approx(outputs[hybrid.PH](), rel=1e-8, abs=0)
 
 
-def test_native_replay_and_audit(run: hybrid.HybridBrineResult) -> None:
+def test_constant_volume_pressure_bar_conversion_and_audit(run: hybrid.HybridBrineResult) -> None:
     model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", hybrid.NACL)]))
     amounts = (55.508 * (1 - run.recovery), 1.0, 1.0)
     x = [n / sum(amounts) for n in amounts]
@@ -72,5 +72,5 @@ def test_native_replay_and_audit(run: hybrid.HybridBrineResult) -> None:
     assert activity is not None
     density = model.state(298.15, P=1e5, x=pure_water, phase="liquid").molar_density
     pressure_pa = -engine.GAS_CONSTANT_J_PER_MOL_K * 298.15 * density * log(activity)
-    assert run.osmotic_pressure_bar * 1e5 == pytest.approx(pressure_pa, rel=1e-10, abs=0)
+    assert run.osmotic_pressure_constant_volume_bar * 1e5 == pytest.approx(pressure_pa, rel=1e-10, abs=0)
     assert run.audit["endpoint"]["status"] == run.audit["charge"]["status"] == "passed"
