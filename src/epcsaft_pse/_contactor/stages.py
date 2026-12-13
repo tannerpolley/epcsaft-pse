@@ -18,9 +18,9 @@ from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
 from ..block import EpcsaftBlockData
-from ..equilibrium import AMOUNT_RTOL
+from ..equilibrium import AMOUNT_RTOL, OutputKey
 from .energy import close_energy_balance, free_stage_temperature, system_enthalpy_output
-from .flows import MOLAR_FLOW, stage_flows
+from .flows import from_molar_amount, stage_flows, to_molar_flow
 from .imposed_rows import Pair
 
 if TYPE_CHECKING:
@@ -33,21 +33,32 @@ class _StageEquilibriumData(EpcsaftBlockData):
     _stage_flows = True
     CONFIG = EpcsaftBlockData.CONFIG()
     CONFIG.declare("conserved_outlets", ConfigValue())
+    CONFIG.declare("imposed_mass_outlets", ConfigValue())
+    CONFIG.declare("outlet_molar_masses", ConfigValue())
 
     def build(self) -> None:
         super().build()
         assert self._equilibrium is not None
+        masses: Mapping[str, float] | None = self.config.outlet_molar_masses
+        if masses is not None and self.config.imposed_mass_outlets:
+            for pair, var in self.config.imposed_mass_outlets.items():
+                key: OutputKey = ("phase_comp_amount", pair)
+                expr = from_molar_amount(self._equilibrium.row(key), pair[1], u.get_units(var), masses)
+                self.outputs[key] = var
+                self._expressions[key] = expr
+                self.output_constraints[key] = var == expr
         self.conserved = {
             pair: (outlet, self._equilibrium.row(("phase_comp_amount", pair)))
             for pair, outlet in self.config.conserved_outlets.items()
         }
 
     def initialize(self) -> None:
+        masses: Mapping[str, float] | None = self.config.outlet_molar_masses
         try:
             super().initialize()
-            for outlet, callback in self.conserved.values():
+            for (_, j), (outlet, callback) in self.conserved.items():
                 if outlet.is_variable_type():
-                    amount = value(u.convert(value(callback) * MOLAR_FLOW, u.get_units(outlet)))
+                    amount = value(from_molar_amount(value(callback), j, u.get_units(outlet), masses))
                     outlet.set_value(amount)
                     # This conserved outlet becomes an independent feed coordinate downstream.
                     if amount and iscale.get_scaling_factor(outlet) is None:
@@ -74,12 +85,34 @@ class _StageEquilibriumData(EpcsaftBlockData):
             raise
 
     def audit(self) -> dict[str, Any]:
-        result = super().audit()
+        masses: Mapping[str, float] | None = self.config.outlet_molar_masses
+        if masses is None:
+            result = super().audit()
+        else:
+            comp = self._composition
+            result = {}
+            if comp.counter_ion is not None:
+                delta = comp.imbalance()
+                weight = value(comp.weights[comp.counter_ion])
+                result["charge"] = {
+                    "counter_ion": comp.counter_ion,
+                    "delta": delta,
+                    "eliminated_weight": weight,
+                    "status": "passed" if weight >= 0 and delta <= self.config.charge_tolerance else "failed",
+                }
+            assert self._equilibrium is not None
+            amounts: dict[OutputKey, Any] = {}
+            for key, flow in self.outputs.items():
+                if key[0] == "phase_comp_amount" and isinstance(key[1], tuple):
+                    amounts[key] = to_molar_flow(flow, key[1][1], masses) * u.s
+                else:
+                    amounts[key] = flow * u.s
+            result.update(self._equilibrium.audit(amounts))
         comparisons = {}
         for pair, (outlet, callback) in self.conserved.items():
             check: dict[str, Any] = {}
             try:
-                check["flow"] = value(u.convert(outlet, MOLAR_FLOW))
+                check["flow"] = value(to_molar_flow(outlet, pair[1], masses))
                 check["callback"] = callback()
                 same = isclose(check["flow"], check["callback"], rel_tol=AMOUNT_RTOL)
                 check["status"] = "same" if same else "different"
@@ -129,9 +162,11 @@ def assemble_stages(
     model: Mixture,
     problem: eq.Problem,
     streams: tuple[str, str],
+    pressure_owner: str | None,
     native_phase: Mapping[str, str],
     names: dict[str, str],
     phases: Mapping[str, str],
+    molar_masses: Mapping[str, float] | None,
     imposed: list[Pair],
     temperature: Any,
     pressure: Any,
@@ -140,43 +175,63 @@ def assemble_stages(
     energy: bool,
     options: Mapping[str, Any],
 ) -> Any:
-    """Build and initialize the stage Block in the aqueous flow order; the caller attaches it to the unit."""
-    aqueous, organic = streams
-    aqueous_config = unit.config.streams[aqueous]
+    """Build and initialize the stage Block in the pressure-owning stream flow order."""
+    p_stream = pressure_owner if pressure_owner is not None else streams[0]
+    other_p_stream = streams[1] if p_stream == streams[0] else streams[0]
+    t_stream = "aqueous" if energy and "aqueous" in streams else streams[0]
+    other_t_stream = streams[1] if t_stream == streams[0] else streams[0]
+    p_config = unit.config.streams[p_stream]
+
     time = unit.flowsheet().time
     stages = Block(time, unit.elements, concrete=True)
     order = list(unit.elements)
-    if aqueous_config.flow_direction == FlowDirection.backward:
+    if p_config.flow_direction == FlowDirection.backward:
         order.reverse()
     for t, e in product(time, order):
         stage = stages[t, e]
         states = {s: _get_state_blocks(unit, t, e, s) for s in streams}
-        aq_in, aq_out, _ = states[aqueous]
-        org_out = states[organic][1]
+        t_out = states[t_stream][1]
+        other_t_out = states[other_t_stream][1]
         if energy:
-            stage_t = free_stage_temperature(aq_out)
+            stage_t = free_stage_temperature(t_out)
             guess = _stage_specification(temperature, t, e, u.K)
             stage_t.set_value(value(u.convert(guess, u.get_units(stage_t))))
         else:
-            stage_t = _bind_stage_state(
-                stage, "temperature_specification", aq_out, "temperature", _stage_specification(temperature, t, e, u.K)
-            )
-        if aqueous_config.has_pressure_balance:
-            p_in = aq_in.pressure
-            if aqueous_config.has_pressure_change:
-                dp = getattr(unit, aqueous + "_deltaP")[t, e]
-                p_in = p_in + u.convert(dp, u.get_units(p_in))
-            aq_out.pressure.set_value(u.convert(p_in, u.get_units(aq_out.pressure)))
-            stage_p = aq_out.pressure
-        else:
-            stage_p = _bind_stage_state(
-                stage, "pressure_specification", aq_out, "pressure", _stage_specification(pressure, t, e, u.Pa)
-            )
-        _bind_stage_state(stage, "equal_temperature", org_out, "temperature", stage_t)
-        _bind_stage_state(stage, "equal_pressure", org_out, "pressure", stage_p)
+            t_spec = _stage_specification(temperature, t, e, u.K)
+            if getattr(t_out, "temperature", None) is None and getattr(other_t_out, "temperature", None) is not None:
+                stage_t = _bind_stage_state(stage, "temperature_specification", other_t_out, "temperature", t_spec)
+            else:
+                stage_t = _bind_stage_state(stage, "temperature_specification", t_out, "temperature", t_spec)
+                _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", stage_t)
+        if energy:
+            _bind_stage_state(stage, "equal_temperature", other_t_out, "temperature", stage_t)
 
-        feed, outlets = stage_flows(states, phases, names)
+        p_in, p_out, _ = states[p_stream]
+        other_p_out = states[other_p_stream][1]
+        if pressure_owner is not None:
+            inlet_p = p_in.pressure
+            if p_config.has_pressure_change:
+                dp = getattr(unit, p_stream + "_deltaP")[t, e]
+                inlet_p = inlet_p + u.convert(dp, u.get_units(inlet_p))
+            p_out.pressure.set_value(u.convert(inlet_p, u.get_units(p_out.pressure)))
+            stage_p = p_out.pressure
+            _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
+        else:
+            p_spec = _stage_specification(pressure, t, e, u.Pa)
+            if getattr(p_out, "pressure", None) is None and getattr(other_p_out, "pressure", None) is not None:
+                stage_p = _bind_stage_state(stage, "pressure_specification", other_p_out, "pressure", p_spec)
+            else:
+                stage_p = _bind_stage_state(stage, "pressure_specification", p_out, "pressure", p_spec)
+                _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
+
+        feed, outlets = stage_flows(states, phases, names, molar_masses)
         energy_outputs = system_enthalpy_output(stage) if energy else {}
+        imposed_map = {(native_phase[s], j): outlets[s, j] for s, j in imposed}
+        direct_outputs = (
+            energy_outputs
+            if molar_masses is not None
+            else {("phase_comp_amount", pair): var for pair, var in imposed_map.items()} | energy_outputs
+        )
         stage.equilibrium = _StageEquilibrium(
             mode="equilibrium",
             model=model,
@@ -186,10 +241,12 @@ def assemble_stages(
             counter_ion=counter_ion,
             identity_component=identity_component,
             state={"temperature": stage_t, "pressure": stage_p},
-            outputs={("phase_comp_amount", (native_phase[s], j)): outlets[s, j] for s, j in imposed} | energy_outputs,
+            outputs=direct_outputs,
+            imposed_mass_outlets=imposed_map if molar_masses is not None else None,
             conserved_outlets={
                 (native_phase[s], j): out for (s, j), out in outlets.items() if (s, j) not in imposed
             },
+            outlet_molar_masses=molar_masses,
             **options,
         )
         stage.equilibrium.initialize()

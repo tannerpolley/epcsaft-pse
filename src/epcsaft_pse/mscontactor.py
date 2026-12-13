@@ -1,19 +1,22 @@
-"""Close the two liquid streams of the IDAES MSContactor used by PrOMMiS.
+"""Close liquid-liquid or vapor-liquid streams of the IDAES MSContactor.
 
-With ``energy=True`` each stage temperature is free and the stage closes one energy
-balance on the Engine's single enthalpy basis: the inlet liquids at their own T, P and
-composition (row-1 molar enthalpy) plus ``heat_duty`` equal the stage's equilibrium
-system enthalpy. A two-liquid nonreactive stage satisfies the inlet basis exactly (G3).
+Steady-state stages admit two fluid streams (LL or VL) on either molar or mass
+material-flow terms. Mass flows convert to the Engine's one-second molar batch using
+declared physical species molar masses (kg/mol) and project back to port units at
+stage outlets.
+
+With ``energy=True`` each nonreactive two-liquid molar stage temperature is free and
+closes one energy balance on the Engine's single enthalpy basis (S4c-1).
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 
 from ._contactor.energy import _inlet_enthalpy, require_nonreactive
-from ._contactor.flows import require_steady_molar
+from ._contactor.flows import admit_flow_basis, resolve_molar_masses
 from ._contactor.imposed_rows import (
     Pair,
     _imposed_rows,
@@ -23,7 +26,12 @@ from ._contactor.imposed_rows import (
     stage_reactions,
 )
 from ._contactor.stages import ContactorEquilibrium, assemble_stages, require_unstaged
-from ._contactor.streams import admit_phases, admit_unit, two_liquid_phases
+from ._contactor.streams import (
+    admit_phases,
+    admit_unit,
+    fluid_phases,
+    two_liquid_phases,
+)
 
 __all__ = [
     "ContactorEquilibrium",
@@ -44,30 +52,29 @@ def adapt_mscontactor(
     temperature: Any,
     identity_component: str,
     pressure: Any = None,
-    reaction_keys: Mapping[str | int, str] | None = None,
-    aqueous: str = "aqueous",
-    organic: str = "organic",
+    reaction_keys: Mapping[str | int, str | Pair] | None = None,
+    aqueous: str | None = None,
+    organic: str | None = None,
+    streams: Sequence[str] | None = None,
     species: Mapping[str, str] | None = None,
     engine_phases: Mapping[str, str] | None = None,
+    molar_masses: Mapping[str, Any] | None = None,
     counter_ion: str | None = None,
     energy: bool = False,
     **options: Any,
 ) -> ContactorEquilibrium:
     """Attach equilibrium stages to an initialized MSContactor or PrOMMiS SolventExtraction.
 
-    Stream names identify Engine phases unless mapped explicitly by engine_phases. Each package supplies one
-    distinct phase and molar material-flow terms. Component aliases (flowsheet to Engine) apply to both
-    streams. Use flowsheet names for keys. Supply temperature in K and, when both streams disable pressure
-    balances, pressure in Pa. Both specifications accept units and can be scalar or indexed by (time, element).
-    Initialize feed, interior and side states before calling. Each native record
-    uses one second of the incoming flows, including side streams.
+    Admits steady-state liquid-liquid or vapor-liquid stages with molar or mass material-flow
+    terms. Stream names identify Engine phases unless mapped explicitly by ``engine_phases``;
+    select stream aliases via ``streams`` (or ``aqueous``/``organic``) or let a two-stream
+    contactor use its declared stream pair. Component aliases (flowsheet to Engine) apply to
+    both streams. Mass-flow streams map kg/s ↔ mol/s through declared physical species molar
+    masses (stream ``mw_comp``, ``molar_masses``, or Engine parameters in kg/mol).
 
-    With energy=True the stage temperature (the aqueous outlet temperature Var) is free, starting from
-    temperature, and stage.heat_duty (W) is fixed at 0 (adiabatic). Stage energy balance:
-    Σ_inlets Σ_j n_j h_row1(T_in, P_in, x_in) + heat_duty = system_enthalpy(T, P, stage feed). Absent or
-    zero-fixed species enter the full model's inlet record as the constant 0 (a structural zero). A free
-    species initialized at exact zero, or a partially populated electrolyte stream combining a structurally
-    zero ion with a live ion, is refused at build time (Engine G1, tannerpolley/epcsaft#516).
+    With ``energy=True`` (currently nonreactive two-liquid molar stages; reactive and VL
+    stage energy belong to P8), the stage temperature is free and ``stage.heat_duty`` (W) is
+    fixed at 0 (adiabatic), preserving Engine G1 zero-support refusals.
     """
     if other := options.keys() - {
         "derivatives",
@@ -79,38 +86,46 @@ def adapt_mscontactor(
         raise ValueError(
             f"Unsupported MSContactor equilibrium options: {sorted(other)}"
         )
-    unit, streams = admit_unit(unit, aqueous, organic)
-    require_steady_molar(unit)
+    unit, stream_pair = admit_unit(unit, aqueous, organic, streams=streams)
+    admit_flow_basis(unit, energy=energy)
     require_unstaged(unit)
-    declared_phases = two_liquid_phases(problem)
     if energy:
         require_nonreactive(problem)
-    native_phase, names, phases = admit_phases(
+        declared_phases = two_liquid_phases(problem)
+    else:
+        declared_phases = fluid_phases(problem)
+    native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
         model=model,
         declared_phases=declared_phases,
-        streams=streams,
+        streams=stream_pair,
         species=species,
         engine_phases=engine_phases,
         pressure=pressure,
     )
+    resolved_masses = resolve_molar_masses(unit, stream_pair, model, names, molar_masses)
     package, imposed, matrix = stage_reactions(
         unit,
+        model,
         problem,
-        streams=streams,
+        streams=stream_pair,
+        canonical_streams=canonical_streams,
         native_phase=native_phase,
         phases=phases,
         names=names,
+        molar_masses=resolved_masses,
         reaction_keys=reaction_keys or {},
     )
     unit.equilibrium_stages = assemble_stages(
         unit,
         model=model,
         problem=problem,
-        streams=streams,
+        streams=stream_pair,
+        pressure_owner=pressure_owner,
         native_phase=native_phase,
         names=names,
         phases=phases,
+        molar_masses=resolved_masses,
         imposed=imposed,
         temperature=temperature,
         pressure=pressure,
