@@ -15,15 +15,25 @@ from epcsaft import equilibrium as eq
 from ._contactor.energy import _inlet_enthalpy, require_nonreactive
 from ._contactor.flows import require_steady_molar
 from ._contactor.imposed_rows import (
+    Pair,
     _imposed_rows,
     _install_reactions,
+    _ReactionPackage,
     mscontactor_reactions,
     stage_reactions,
 )
 from ._contactor.stages import ContactorEquilibrium, assemble_stages, require_unstaged
 from ._contactor.streams import admit_phases, admit_unit, two_liquid_phases
 
-__all__ = ["ContactorEquilibrium", "_imposed_rows", "_inlet_enthalpy", "adapt_mscontactor", "mscontactor_reactions"]
+__all__ = [
+    "ContactorEquilibrium",
+    "Pair",
+    "_ReactionPackage",
+    "_imposed_rows",
+    "_inlet_enthalpy",
+    "adapt_mscontactor",
+    "mscontactor_reactions",
+]
 
 
 def adapt_mscontactor(
@@ -59,8 +69,16 @@ def adapt_mscontactor(
     species initialized at exact zero, or a partially populated electrolyte stream combining a structurally
     zero ion with a live ion, is refused at build time (Engine G1, tannerpolley/epcsaft#516).
     """
-    if other := options.keys() - {"derivatives", "warm_start", "minimum_gap", "continuation", "charge_tolerance"}:
-        raise ValueError(f"Unsupported MSContactor equilibrium options: {sorted(other)}")
+    if other := options.keys() - {
+        "derivatives",
+        "warm_start",
+        "minimum_gap",
+        "continuation",
+        "charge_tolerance",
+    }:
+        raise ValueError(
+            f"Unsupported MSContactor equilibrium options: {sorted(other)}"
+        )
     unit, streams = admit_unit(unit, aqueous, organic)
     require_steady_molar(unit)
     require_unstaged(unit)
