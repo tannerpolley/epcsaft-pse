@@ -56,7 +56,7 @@ def mscontactor_reactions(
     """
     if flow_basis not in (MaterialFlowBasis.molar, MaterialFlowBasis.mass):
         raise ValueError(f"Unsupported flow_basis {flow_basis!r}; select MaterialFlowBasis.molar or mass")
-    problem = admit_solid(problem)
+    problem = admit_solid(problem, model=model)
     declared = fluid_phases(problem)
     supports = {p.name: tuple(p.support) for p in declared if p.support is not None}
     if aqueous is not None and aqueous not in supports:

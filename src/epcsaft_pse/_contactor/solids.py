@@ -3,9 +3,10 @@
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from math import inf, isfinite
+from math import fsum, inf, isfinite
 from typing import Any
 
+from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
@@ -20,7 +21,7 @@ from .flows import MOLAR_FLOW, MOLAR_MASS, to_molar_flow
 from .streams import fluid_phases
 
 
-def admit_solid(problem: eq.Problem, *, energy: bool = False) -> eq.Problem:
+def admit_solid(problem: eq.Problem, *, model: Mixture | None, energy: bool = False) -> eq.Problem:
     """Keep the solid out of fluid admission, reactions and transfer row selection."""
     if not problem.solids:
         return problem
@@ -39,8 +40,16 @@ def admit_solid(problem: eq.Problem, *, energy: bool = False) -> eq.Problem:
         raise ValueError("Solid removal requires one liquid and one vapor; two liquids are not qualified")
     liquid = next(p for p in phases if p.kind == "liquid")
     for j, nu in solid.formula.items():
+        if not isfinite(nu) or nu < 0:
+            raise ValueError(f"Solid formula coefficient for {j} must be finite and nonnegative")
         if nu and j not in (liquid.support or ()):
             raise ValueError(f"Solid formula species {j} is outside the liquid support")
+    if not any(solid.formula.values()):
+        raise ValueError("Solid formula requires at least one positive coefficient")
+    if model is not None:
+        charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
+        if fsum(nu * charges[j] for j, nu in solid.formula.items() if nu) != 0:
+            raise ValueError("Solid formula must be charge neutral")
     return fluid
 
 
@@ -68,26 +77,31 @@ def preserve_initialization(unit: Any, solids: Sequence[eq.Solid]) -> Iterator[N
 
 
 def _index(block: Any, liquid: Mapping[str, float]) -> float:
-    """Use the property record on a numerical liquid composition, without projecting charge."""
+    """Check the declared liquid before evaluating its electroneutral property weights."""
     cfg = block.config
     solid = cfg.solids[0]
     if not all(isfinite(n) and n >= 0 for n in liquid.values()) or sum(liquid.values()) <= 0:
         raise ValueError("Expected nonnegative liquid amounts and a positive liquid total")
-    if any(nu and liquid[j] == 0 for j, nu in solid.formula.items()):
-        return -inf  # zero activity product, no logarithm or derivative at the boundary
+    # Close the ASL charge sum on its last populated ion so projection leaves absent ions at zero.
+    comp = block._composition
+    ion = next((cfg.species[j] for j in reversed(comp.keys) if comp.charges[j] and liquid[cfg.species[j]] > 0), None)
     probe = Block(concrete=True)
-    key = ("saturation_index", solid.name)
     probe.state = EpcsaftBlock(
         model=cfg.model,
         state={"temperature": value(block._state[0]), "pressure": value(block._state[1])},
         composition=liquid,
         basis="mol",
-        _allow_uneliminated_charge=True,
+        counter_ion=ion,
+        charge_tolerance=cfg.charge_tolerance,
+        _allow_uneliminated_charge=ion is None,
         solids=cfg.solids,
         neutral_reference=cfg.problem.neutral_reference,
-        outputs={key: None},
+        outputs={},
     )
-    index = value(probe.state._expressions[key])
+    probe.state._check_charge()
+    if any(nu and liquid[j] == 0 for j, nu in solid.formula.items()):
+        return -inf  # zero activity product, no logarithm or derivative at the boundary
+    index = value(probe.state._property("saturation_index", solid.name))
     if not isfinite(index):
         raise ValueError(f"Nonfinite saturation index for {solid.name}")
     return index

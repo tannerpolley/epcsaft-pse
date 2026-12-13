@@ -98,7 +98,7 @@ def adapt_mscontactor(
     admit_flow_basis(unit, energy=energy)
     require_unstaged(unit)
     solids = problem.solids
-    problem = admit_solid(problem, energy=energy)
+    problem = admit_solid(problem, model=model, energy=energy)
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
     native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
