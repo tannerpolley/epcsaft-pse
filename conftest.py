@@ -1,4 +1,7 @@
-"""Test options for the full-dependency CI job."""
+"""Test options and fetched-input discovery for checkout test runs."""
+
+import os
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +13,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    if "EPCSAFT_SOURCE_DIR" not in os.environ:
+        try:
+            import epcsaft
+        except ImportError:
+            epcsaft = None
+        if epcsaft is not None:
+            fetched = Path(__file__).resolve().parent / "build" / "engine-wheels" / f"v{epcsaft.__version__}"
+            if (fetched / "data" / "packets").is_dir():
+                os.environ["EPCSAFT_SOURCE_DIR"] = str(fetched)
     if config.getoption("--fail-on-skip"):
         config.pluginmanager.register(FailOnSkip())
 

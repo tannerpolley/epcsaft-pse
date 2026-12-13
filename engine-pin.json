@@ -1,7 +1,58 @@
 {
-  "tag": "v0.2.2",
-  "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
-  "filename": "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl",
-  "sha256": "969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f",
-  "wheel_path": "build/engine-wheels/v0.2.2/epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl"
+  "repository": "tannerpolley/epcsaft",
+  "floor": "0.2.2",
+  "current": "0.2.2",
+  "historical_replay": {
+    "key": "0.2.2/cp313/manylinux_2_39_x86_64",
+    "version": "0.2.2",
+    "tag": "v0.2.2",
+    "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+    "abi": "cp313",
+    "platform": "manylinux_2_39_x86_64",
+    "wheel": "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl",
+    "sha256": "969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f",
+    "asl_library_sha256": "bbbf001ac4f4745226ddcf8166aee85ce17e0cd42a14eeac6570703519056c55"
+  },
+  "releases": {
+    "0.2.2": {
+      "tag": "v0.2.2",
+      "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+      "archive_sha256": "c70f3712e5a52f0d992a60a2503455663bf88bf121ce143067e598837ad82925",
+      "wheels": {
+        "0.2.2/cp312/manylinux_2_39_x86_64": {
+          "abi": "cp312",
+          "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+          "platform": "manylinux_2_39_x86_64",
+          "sha256": "87032aca1ef8bf9f8f8236cf7bd92465f0823d4ad08d661ae22d50140fc88cdd",
+          "tags": [
+            "cp312-cp312-manylinux_2_39_x86_64"
+          ],
+          "version": "0.2.2",
+          "wheel": "epcsaft-0.2.2-cp312-cp312-manylinux_2_39_x86_64.whl"
+        },
+        "0.2.2/cp313/manylinux_2_39_x86_64": {
+          "abi": "cp313",
+          "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+          "platform": "manylinux_2_39_x86_64",
+          "sha256": "969284473979c1d4a1c687fd6a6040737e029bd487f0d614a04306e9a37ff74f",
+          "tags": [
+            "cp313-cp313-manylinux_2_39_x86_64"
+          ],
+          "version": "0.2.2",
+          "wheel": "epcsaft-0.2.2-cp313-cp313-manylinux_2_39_x86_64.whl"
+        },
+        "0.2.2/cp314/manylinux_2_39_x86_64": {
+          "abi": "cp314",
+          "commit": "76feff4e9d94fd2d3ee0687185883fdb06f05989",
+          "platform": "manylinux_2_39_x86_64",
+          "sha256": "f3829b6c514dd6cc82665ce27f188d0a4693c59573261b3c012e823fcb5589a9",
+          "tags": [
+            "cp314-cp314-manylinux_2_39_x86_64"
+          ],
+          "version": "0.2.2",
+          "wheel": "epcsaft-0.2.2-cp314-cp314-manylinux_2_39_x86_64.whl"
+        }
+      }
+    }
+  }
 }

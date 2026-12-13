@@ -5,8 +5,11 @@ prommis: an `.[prommis]`-only environment imports epcsaft_pse.prommis and builds
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def base() -> None:
@@ -37,6 +40,11 @@ def prommis() -> None:
 
     from epcsaft_pse.examples._salt_inputs import packet_root
     from epcsaft_pse.prommis import adapt_ion_exchange
+
+    if "EPCSAFT_SOURCE_DIR" not in os.environ and "EPCSAFT_PACKETS_DIR" not in os.environ:
+        fetched = ROOT / "build" / "engine-wheels" / f"v{engine.__version__}"
+        if not engine.installed_packet_root().is_dir() and (fetched / "data" / "packets").is_dir():
+            os.environ["EPCSAFT_SOURCE_DIR"] = str(fetched)
 
     ids = ("water", "lithium-cation", "sodium-cation", "chloride-anion")
     model = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/1", ids)]))
