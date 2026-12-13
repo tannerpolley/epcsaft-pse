@@ -8,8 +8,8 @@ version = "0.3.0"
 description = "Process systems engineering interfaces for the ePC-SAFT Engine"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
-license = "GPL-3.0-only"
-license-files = ["LICENSE"]
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "epcsaft>=0.2.2,<0.3",
     "idaes-pse>=2.13",

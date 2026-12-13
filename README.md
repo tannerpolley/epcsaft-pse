@@ -7,9 +7,14 @@ owns all thermodynamic equations, property and equilibrium calculations, and
 their derivatives. Applications own their chemistry, parameter adoption and
 process models.
 
-The package is licensed under [GNU GPLv3](LICENSE). Install the Engine
-with Conda and the interface with pip on Linux (`linux-64`) or Windows
-(`win-64`).
+The package is licensed under the [BSD 3-Clause License](LICENSE). Releases
+0.2.0 and 0.3.0 were published under GPL-3.0-only and keep those terms. The
+Engine and other dependencies carry their own licenses; the Engine 0.2.2 used
+below is GPL-3.0-only with an Ipopt linking permission. [NOTICE](NOTICE) lists
+third-party material and data terms.
+
+Install the Engine with Conda and the interface with pip on Linux (`linux-64`)
+or Windows (`win-64`).
 
 ```sh
 conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.2
