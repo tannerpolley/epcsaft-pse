@@ -8,6 +8,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,11 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
 
+import check_optional_extras
 import engine_pin
 
 ROOT = Path(__file__).resolve().parents[1]
+_EXTRA_MARKER_RE = re.compile(r"""^\s*extra\s*==\s*(['"])([A-Za-z0-9._-]+)\1\s*$""")
 
 # Gross & Sadowski (2001) methane-ethane binary parameter document for self-contained ASL/block checks.
 _METHANE_ETHANE_PARAMETERS: dict[str, Any] = {
@@ -238,34 +241,102 @@ def _check_metadata_headers(meta: Any, project: Mapping[str, Any]) -> None:
         c.strip() for c in project["requires-python"].split(",")
     }:
         raise ValueError(f"distribution Requires-Python {req_py!r} differs from {project['requires-python']!r}")
-    reqs = set(meta.get_all("Requires-Dist", []))
-    for expected_sub in ("epcsaft<0.3,>=0.2.2", "idaes-pse<3,>=2.13", "pyomo<7,>=6.10.1"):
-        alt = expected_sub.split(",")[1] + "," + expected_sub.split(",")[0]
-        name = expected_sub.split("<")[0]
-        if not any(r in {expected_sub, f"{name}{alt.removeprefix(name)}"} or r == expected_sub for r in reqs):
-            # Normalize clause order when checking PEP 508 specifiers.
-            normalized = {
-                r.split(";")[0].strip().replace(" ", "")
-                for r in reqs
-                if ";" not in r
-            }
-            want_clauses = set(expected_sub.removeprefix(name).split(","))
-            matched = any(
-                item.startswith(name) and set(item.removeprefix(name).split(",")) == want_clauses
-                for item in normalized
-            )
-            if not matched:
-                raise ValueError(f"missing core Requires-Dist {expected_sub!r} in {sorted(reqs)}")
+
+    expected_core: dict[str, tuple[tuple[str, str], ...]] = {}
+    for dep in project["dependencies"]:
+        name, clauses, marker = engine_pin.parse_requirement(dep)
+        if marker is not None:
+            raise ValueError(f"unexpected marker on pyproject.toml core dependency {dep!r}")
+        expected_core[name] = clauses
+
+    actual_core: dict[str, tuple[tuple[str, str], ...]] = {}
+    for raw_req in meta.get_all("Requires-Dist", []):
+        name, clauses, marker = engine_pin.parse_requirement(raw_req)
+        if marker is None:
+            if name in actual_core:
+                raise ValueError(f"duplicate core Requires-Dist for {name!r}")
+            actual_core[name] = clauses
+
+    if actual_core != expected_core:
+        raise ValueError(f"core Requires-Dist {actual_core!r} differs from pyproject.toml {expected_core!r}")
 
 
 def _wheel_supports_joint_idaes_extra(engine_wheel: Path) -> bool:
-    """Return True when the Engine wheel's [idaes] extra admits idaes-pse >= 2.13 (post-#542)."""
+    """Return True when the Engine wheel's [idaes] extra declares post-#542 joint IDAES/Pyomo ranges."""
     prelim = engine_pin.normalize_wheel_target(engine_wheel.name)
     info = f"epcsaft-{prelim['version']}.dist-info"
     with ZipFile(engine_wheel) as archive:
         meta = BytesParser().parsebytes(archive.read(f"{info}/METADATA"))
-    reqs = meta.get_all("Requires-Dist", [])
-    return not any("idaes-pse==2.12.0" in r.replace(" ", "") for r in reqs)
+
+    extras = {engine_pin.normalize_package_name(e) for e in meta.get_all("Provides-Extra", []) if e.strip()}
+    if "idaes" not in extras:
+        return False
+
+    idaes_clauses: list[tuple[str, str]] = []
+    pyomo_clauses: list[tuple[str, str]] = []
+    saw_idaes_extra_dep = False
+    saw_pyomo_extra_dep = False
+    for raw_req in meta.get_all("Requires-Dist", []):
+        try:
+            name, clauses, marker = engine_pin.parse_requirement(raw_req)
+        except ValueError:
+            return False
+        if marker is not None:
+            m = _EXTRA_MARKER_RE.fullmatch(marker)
+            if m is None:
+                if name in {"idaes-pse", "pyomo"}:
+                    return False
+                continue
+            if engine_pin.normalize_package_name(m.group(2)) != "idaes":
+                continue
+            is_idaes_extra = True
+        else:
+            is_idaes_extra = False
+
+        if name == "idaes-pse":
+            if is_idaes_extra:
+                saw_idaes_extra_dep = True
+            idaes_clauses.extend(clauses)
+        elif name == "pyomo":
+            if is_idaes_extra:
+                saw_pyomo_extra_dep = True
+            pyomo_clauses.extend(clauses)
+
+    if not (saw_idaes_extra_dep and saw_pyomo_extra_dep and idaes_clauses and pyomo_clauses):
+        return False
+    return (
+        engine_pin.version_satisfies("2.13.0", idaes_clauses)
+        and engine_pin.version_satisfies("2.14.0", idaes_clauses)
+        and not engine_pin.version_satisfies("3.0.0", idaes_clauses)
+        and engine_pin.version_satisfies("6.10.1", pyomo_clauses)
+        and engine_pin.version_satisfies("6.11.0", pyomo_clauses)
+        and not engine_pin.version_satisfies("7.0.0", pyomo_clauses)
+    )
+
+
+def _verify_installed_versions(
+    versions: Mapping[str, str],
+    pyproject_path: Path = ROOT / "pyproject.toml",
+) -> None:
+    declared = engine_pin.declared_dependencies(pyproject_path)
+    for pkg_name, clauses in declared.items():
+        actual = versions.get(pkg_name)
+        if actual is None or not engine_pin.version_satisfies(actual, clauses):
+            raise AssertionError(f"installed {pkg_name} {actual!r} violates pyproject.toml {clauses!r}")
+
+
+def _verify_conda_meta_record(
+    meta_json: Mapping[str, Any],
+    *,
+    conda_platform: str | None = None,
+    conda_sha256: str | None = None,
+) -> None:
+    if conda_platform is not None and meta_json.get("subdir") != conda_platform:
+        raise AssertionError(f"conda package subdir {meta_json.get('subdir')!r} != {conda_platform!r}")
+    if conda_sha256 is not None:
+        actual_sha = meta_json.get("sha256")
+        if not isinstance(actual_sha, str) or actual_sha != conda_sha256:
+            raise AssertionError(f"conda package sha256 {actual_sha!r} != {conda_sha256!r}")
 
 
 def _run_pip_check(python_executable: str) -> None:
@@ -331,17 +402,14 @@ def verify_current_environment(
     if not ((3, 12) <= py_ver < (3, 15)):
         raise AssertionError(f"unexpected Python version: {sys.version}")
 
-    if not engine_pin.engine_version_compatible(epcsaft.__version__, ROOT / "pyproject.toml"):
-        raise AssertionError(f"installed epcsaft {epcsaft.__version__} violates pyproject.toml bounds")
-
-    idaes_ver = tuple(int(x) for x in metadata.version("idaes-pse").split(".")[:2])
-    pyomo_parts = [int(x) for x in metadata.version("pyomo").split(".")[:3]]
-    while len(pyomo_parts) < 3:
-        pyomo_parts.append(0)
-    if not ((2, 13) <= idaes_ver < (3, 0)):
-        raise AssertionError(f"installed idaes-pse {metadata.version('idaes-pse')} outside >=2.13,<3")
-    if not ((6, 10, 1) <= tuple(pyomo_parts) < (7, 0, 0)):
-        raise AssertionError(f"installed pyomo {metadata.version('pyomo')} outside >=6.10.1,<7")
+    _verify_installed_versions(
+        {
+            "epcsaft": epcsaft.__version__,
+            "idaes-pse": metadata.version("idaes-pse"),
+            "pyomo": metadata.version("pyomo"),
+        },
+        ROOT / "pyproject.toml",
+    )
 
     origin, prov_sha256 = epcsaft.provenance()
     if mode == "wheel":
@@ -365,10 +433,7 @@ def verify_current_environment(
         if len(conda_records) != 1:
             raise AssertionError(f"expected one conda-meta record for epcsaft, found {conda_records}")
         meta_json = json.loads(conda_records[0].read_text(encoding="utf-8"))
-        if conda_platform and meta_json.get("subdir") != conda_platform:
-            raise AssertionError(f"conda package subdir {meta_json.get('subdir')!r} != {conda_platform!r}")
-        if conda_sha256 and meta_json.get("sha256") and meta_json["sha256"] != conda_sha256:
-            raise AssertionError(f"conda package sha256 {meta_json.get('sha256')} != {conda_sha256}")
+        _verify_conda_meta_record(meta_json, conda_platform=conda_platform, conda_sha256=conda_sha256)
     elif mode == "pypi":
         if origin != f"installed:{epcsaft.__version__}":
             raise AssertionError(f"expected PyPI installed provenance, got {origin!r}")
@@ -376,19 +441,7 @@ def verify_current_environment(
         raise ValueError(f"unknown mode: {mode!r}")
 
     # A base import never qualifies optional frameworks when they are absent.
-    optional_adapters: tuple[tuple[str, Any, str, dict[str, Any]], ...] = (
-        ("watertap", epcsaft_pse.adapt_nanofiltration_dspmde, "watertap", {}),
-        ("prommis", epcsaft_pse.adapt_ion_exchange, "prommis", {"outputs": {}}),
-    )
-    for extra_pkg, adapter, extra_name, kwargs in optional_adapters:
-        if importlib.util.find_spec(extra_pkg) is None:
-            try:
-                adapter(None, model=None, species={}, counter_ion="Cl_-", **kwargs)
-            except ModuleNotFoundError as exc:
-                if f"epcsaft-pse[{extra_name}]" not in str(exc):
-                    raise AssertionError(f"missing extra name in {exc}") from exc
-            else:
-                raise AssertionError(f"{adapter.__name__} did not refuse when {extra_pkg} is uninstalled")
+    check_optional_extras.check_absent_extras(quiet=True)
 
     # Build self-contained binary mixture with ideal-gas calorics and verify ASL + EpcsaftBlock.
     params = Parameters.from_mapping(_METHANE_ETHANE_PARAMETERS)
@@ -494,8 +547,11 @@ def install_and_verify_wheel(
     pse_wheel: Path,
     release_selector: str = "current",
     manifest_path: Path | None = None,
+    release_json_path: Path | None = None,
+    expected_tag: str | None = None,
     wheels_dir: Path | None = None,
     platform_tag: str | None = None,
+    require_sidecar: bool = False,
     require_engine_idaes_extra: bool = True,
     allow_pre542_floor: bool = False,
 ) -> None:
@@ -517,15 +573,31 @@ def install_and_verify_wheel(
         manifest = rel["wheels"]
         record = engine_pin.select_target(manifest, abi=abi, platform_tag=platform_tag)
         base_dir = wheels_dir if wheels_dir is not None else (ROOT / "build" / "engine-wheels" / rel["tag"])
+        if expected_tag is None:
+            expected_tag = rel["tag"]
+        if release_json_path is None and (base_dir / "release.json").is_file():
+            release_json_path = base_dir / "release.json"
 
+    rel_json = (
+        json.loads(release_json_path.read_text(encoding="utf-8"))
+        if release_json_path is not None
+        else None
+    )
     engine_wheel = (base_dir / record["wheel"]).resolve()
-    checked = engine_pin.verify_wheel(engine_wheel, manifest, expected_key=record["key"])
+    checked = engine_pin.verify_wheel(
+        engine_wheel,
+        manifest,
+        expected_key=record["key"],
+        release_json=rel_json,
+        expected_tag=expected_tag,
+        require_sidecar=require_sidecar,
+    )
 
     use_idaes_extra = _wheel_supports_joint_idaes_extra(engine_wheel)
     if not use_idaes_extra:
         if require_engine_idaes_extra and not allow_pre542_floor:
             raise RuntimeError(
-                f"{engine_wheel.name} still carries pre-#542 idaes-pse==2.12.0 in epcsaft[idaes]; "
+                f"{engine_wheel.name} does not carry post-#542 joint IDAES/Pyomo ranges in epcsaft[idaes]; "
                 "refusing joint Engine[idaes] claim without post-#542 metadata"
             )
         print(
@@ -599,8 +671,15 @@ def _cli() -> int:
     p_joint.add_argument("--pse-wheel", type=Path, required=True)
     p_joint.add_argument("--release", default="current")
     p_joint.add_argument("--manifest", type=Path)
+    p_joint.add_argument("--release-json", type=Path)
+    p_joint.add_argument("--expected-tag")
     p_joint.add_argument("--wheels-dir", type=Path)
     p_joint.add_argument("--platform")
+    p_joint.add_argument(
+        "--require-sidecar",
+        action="store_true",
+        help="require matching <wheel>.sha256 sidecar next to the Engine wheel",
+    )
     p_joint.add_argument(
         "--require-engine-idaes-extra",
         action="store_true",
@@ -638,8 +717,11 @@ def _cli() -> int:
             pse_wheel=args.pse_wheel,
             release_selector=args.release,
             manifest_path=args.manifest,
+            release_json_path=args.release_json,
+            expected_tag=args.expected_tag,
             wheels_dir=args.wheels_dir,
             platform_tag=args.platform,
+            require_sidecar=args.require_sidecar,
             require_engine_idaes_extra=args.require_engine_idaes_extra,
             allow_pre542_floor=args.allow_pre542_floor,
         )

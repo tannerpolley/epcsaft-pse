@@ -1,4 +1,4 @@
-"""Resolve and verify Engine release pins and D1 wheel manifests (VERSION/ABI/PLATFORM)."""
+"""Resolve and verify Engine release pins, D1 wheel manifests, and D5/D6 Conda packages."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import platform as host_platform
 import re
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -20,6 +20,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 ABIS = ("cp312", "cp313", "cp314")
+PYTHONS = ("3.12", "3.13", "3.14")
 PLATFORMS = (
     "manylinux_2_28_x86_64",
     "manylinux_2_28_aarch64",
@@ -32,6 +33,39 @@ CONDA_PLATFORMS = ("linux-64", "win-64", "osx-arm64", "osx-64")
 _WHEEL_RE = re.compile(r"epcsaft-(\d+\.\d+\.\d+)-(cp\d+)-\2-([a-z0-9_.]+)\.whl")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_PEP440_RE = re.compile(
+    r"^\s*v?(?:(?P<epoch>\d+)!)?"
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|rc|pre|preview)[-_.]?(?P<pre_n>\d+)?)?"
+    r"(?:(?:-(?P<post_n1>\d+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>\d+)?))?"
+    r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d+)?)?"
+    r"(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?\s*$",
+    re.IGNORECASE,
+)
+_PRE_MAP = {
+    "a": "a",
+    "alpha": "a",
+    "b": "b",
+    "beta": "b",
+    "c": "rc",
+    "rc": "rc",
+    "pre": "rc",
+    "preview": "rc",
+}
+_REQ_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(.*?)\s*$")
+_CLAUSE_RE = re.compile(r"^(==|!=|>=|<=|>|<|~=)\s*([^\s,()]+)$")
+
+
+class _AutoGlibc:
+    pass
+
+
+_AUTO_GLIBC = _AutoGlibc()
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def parse_version(text: str) -> tuple[int, int, int]:
@@ -42,41 +76,167 @@ def parse_version(text: str) -> tuple[int, int, int]:
     return a, b, c
 
 
-def declared_engine_specifiers(pyproject_path: Path = ROOT / "pyproject.toml") -> list[tuple[str, tuple[int, int, int]]]:
+def _parse_pep440(text: str) -> dict[str, Any]:
+    match = _PEP440_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"invalid PEP 440 version: {text!r}")
+    epoch = int(match.group("epoch") or 0)
+    raw_release = tuple(int(p) for p in match.group("release").split("."))
+    trimmed = list(raw_release)
+    while len(trimmed) > 1 and trimmed[-1] == 0:
+        trimmed.pop()
+    release = tuple(trimmed)
+
+    pre: tuple[str, int] | None = None
+    if match.group("pre_l") is not None:
+        pre = (_PRE_MAP[match.group("pre_l").lower()], int(match.group("pre_n") or 0))
+
+    post: int | None = None
+    if match.group("post_n1") is not None:
+        post = int(match.group("post_n1"))
+    elif match.group("post_l") is not None:
+        post = int(match.group("post_n2") or 0)
+
+    dev: int | None = None
+    if "dev" in text.lower().split("+")[0] and (
+        match.group("dev_n") is not None or re.search(r"[-_.]?dev(?:\+|$|\s)", text, re.IGNORECASE)
+    ):
+        dev = int(match.group("dev_n") or 0)
+
+    # PEP 440 ordering key: pure dev < pre (with optional post/dev) < final < post (with optional dev).
+    if pre is None and post is None and dev is not None:
+        stage: tuple[Any, ...] = (-2, "", -1, -1, dev)
+    elif pre is not None:
+        post_rank = (-1, -1) if post is None else (0, post)
+        dev_rank = (0, dev) if dev is not None else (1, 0)
+        stage = (-1, pre[0], pre[1], post_rank, dev_rank)
+    elif post is None:
+        stage = (0,)
+    else:
+        dev_rank = (0, dev) if dev is not None else (1, 0)
+        stage = (1, post, dev_rank)
+
+    return {
+        "epoch": epoch,
+        "raw_release": raw_release,
+        "release": release,
+        "pre": pre,
+        "post": post,
+        "dev": dev,
+        "key": (epoch, release, stage),
+    }
+
+
+def normalize_package_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def parse_requirement(raw: str) -> tuple[str, tuple[tuple[str, str], ...], str | None]:
+    """Parse a PEP 508 / PEP 566 requirement string into (normalized_name, clauses, marker)."""
+    req_part, sep, marker_part = raw.partition(";")
+    marker = marker_part.strip() if sep else None
+    if sep and not marker:
+        raise ValueError(f"empty environment marker in requirement: {raw!r}")
+    match = _REQ_RE.fullmatch(req_part)
+    if not match:
+        raise ValueError(f"invalid requirement syntax: {raw!r}")
+    name, spec_part = match.groups()
+    spec_part = spec_part.strip()
+    if spec_part.startswith("("):
+        if not spec_part.endswith(")"):
+            raise ValueError(f"unbalanced parentheses in requirement: {raw!r}")
+        spec_part = spec_part[1:-1].strip()
+    elif ")" in spec_part:
+        raise ValueError(f"unexpected parenthesis in requirement: {raw!r}")
+
+    clauses: list[tuple[str, str]] = []
+    if spec_part:
+        for item in spec_part.split(","):
+            cm = _CLAUSE_RE.fullmatch(item.strip())
+            if not cm:
+                raise ValueError(f"unsupported version clause {item!r} in {raw!r}")
+            op, ver_str = cm.groups()
+            _parse_pep440(ver_str)
+            clauses.append((op, ver_str))
+    return normalize_package_name(name), tuple(sorted(clauses)), marker
+
+
+def version_satisfies(version: str, clauses: Sequence[tuple[str, str]]) -> bool:
+    """Evaluate PEP 440 version clauses (including pre-release/post/dev versions)."""
+    ver = _parse_pep440(version)
+    for op, bound_text in clauses:
+        bound = _parse_pep440(bound_text)
+        if op == "==":
+            if ver["key"] != bound["key"]:
+                return False
+        elif op == "!=":
+            if ver["key"] == bound["key"]:
+                return False
+        elif op == ">=":
+            if ver["key"] < bound["key"]:
+                return False
+        elif op == "<=":
+            if ver["key"] > bound["key"]:
+                return False
+        elif op == "<":
+            if ver["key"] >= bound["key"]:
+                return False
+            # PEP 440: <V excludes pre/dev releases of V unless V itself is a pre/dev release.
+            if (
+                bound["pre"] is None
+                and bound["dev"] is None
+                and bound["post"] is None
+                and ver["epoch"] == bound["epoch"]
+                and ver["release"] == bound["release"]
+            ):
+                return False
+        elif op == ">":
+            if ver["key"] <= bound["key"]:
+                return False
+            # PEP 440: >V excludes post-releases of V unless V itself is a post-release.
+            if (
+                bound["post"] is None
+                and ver["epoch"] == bound["epoch"]
+                and ver["release"] == bound["release"]
+                and ver["post"] is not None
+            ):
+                return False
+        elif op == "~=":
+            if len(bound["raw_release"]) < 2:
+                raise ValueError(f"compatible release ~= requires at least two segments: {bound_text!r}")
+            upper_parts = list(bound["raw_release"][:-1])
+            upper_parts[-1] += 1
+            upper = f"{bound['epoch']}!{'.'.join(map(str, upper_parts))}" if bound["epoch"] else ".".join(map(str, upper_parts))
+            if not version_satisfies(version, ((">=", bound_text), ("<", upper))):
+                return False
+        else:
+            raise ValueError(f"unsupported version operator: {op!r}")
+    return True
+
+
+def declared_dependencies(
+    pyproject_path: Path = ROOT / "pyproject.toml",
+) -> dict[str, tuple[tuple[str, str], ...]]:
     project = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]
-    deps = [dep for dep in project["dependencies"] if re.match(r"^epcsaft(?![A-Za-z0-9_-])", dep)]
-    if len(deps) != 1:
-        raise ValueError(f"expected one epcsaft dependency in {pyproject_path}, found {deps}")
-    raw_spec = deps[0].removeprefix("epcsaft").strip()
-    if not raw_spec:
-        raise ValueError("epcsaft dependency must declare explicit version bounds")
-    clauses: list[tuple[str, tuple[int, int, int]]] = []
-    for clause in raw_spec.split(","):
-        match = re.fullmatch(r"(==|>=|<=|>|<)\s*(\d+\.\d+(?:\.\d+)?)", clause.strip())
-        if not match:
-            raise ValueError(f"unsupported epcsaft version clause: {clause!r}")
-        op, ver_text = match.groups()
-        parts = [int(p) for p in ver_text.split(".")]
-        while len(parts) < 3:
-            parts.append(0)
-        clauses.append((op, (parts[0], parts[1], parts[2])))
-    return clauses
+    resolved: dict[str, tuple[tuple[str, str], ...]] = {}
+    for dep in project["dependencies"]:
+        name, clauses, marker = parse_requirement(dep)
+        if marker is not None:
+            raise ValueError(f"unexpected marker on core dependency {dep!r}")
+        if not clauses:
+            raise ValueError(f"core dependency {dep!r} must declare explicit version bounds")
+        if name in resolved:
+            raise ValueError(f"duplicate core dependency {name!r} in {pyproject_path}")
+        resolved[name] = clauses
+    return resolved
 
 
 def engine_version_compatible(version: str, pyproject_path: Path = ROOT / "pyproject.toml") -> bool:
-    ver = parse_version(version)
-    for op, bound in declared_engine_specifiers(pyproject_path):
-        if op == "==" and ver != bound:
-            return False
-        if op == ">=" and ver < bound:
-            return False
-        if op == "<=" and ver > bound:
-            return False
-        if op == ">" and ver <= bound:
-            return False
-        if op == "<" and ver >= bound:
-            return False
-    return True
+    parse_version(version)
+    deps = declared_dependencies(pyproject_path)
+    if "epcsaft" not in deps:
+        raise ValueError(f"missing epcsaft dependency in {pyproject_path}")
+    return version_satisfies(version, deps["epcsaft"])
 
 
 def normalize_wheel_target(wheel_name: str, tags: list[str] | None = None) -> dict[str, Any]:
@@ -156,8 +316,7 @@ def wheel_identity(wheel_path: Path) -> dict[str, Any]:
             raise ValueError(f"METADATA differs from {wheel_path.name}")
         tags = BytesParser().parsebytes(archive.read(f"{info}/WHEEL")).get_all("Tag", [])
     target = normalize_wheel_target(wheel_path.name, tags)
-    with wheel_path.open("rb") as stream:
-        target["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    target["sha256"] = _file_sha256(wheel_path)
     return target
 
 
@@ -306,21 +465,21 @@ def host_platforms(
     *,
     sys_platform: str | None = None,
     machine: str | None = None,
-    glibc: tuple[int, int] | None = None,
+    glibc: tuple[int, int] | None | _AutoGlibc = _AUTO_GLIBC,
 ) -> tuple[str, ...]:
     os_name = sys.platform if sys_platform is None else sys_platform
     arch = (host_platform.machine() if machine is None else machine).lower()
     if os_name.startswith("linux"):
-        detected_glibc = _detect_glibc() if glibc is None else glibc
-        if arch in {"x86_64", "amd64"}:
-            if detected_glibc is not None and detected_glibc < (2, 28):
+        detected_glibc = _detect_glibc() if isinstance(glibc, _AutoGlibc) else glibc
+        if arch in {"x86_64", "amd64", "aarch64", "arm64"}:
+            if detected_glibc is None:
+                raise ValueError("Linux host does not report GNU glibc; manylinux wheels require glibc >= 2.28")
+            if detected_glibc < (2, 28):
                 raise ValueError(f"Linux glibc {detected_glibc[0]}.{detected_glibc[1]} is older than 2.28")
-            if detected_glibc is None or detected_glibc >= (2, 39):
-                return ("manylinux_2_28_x86_64", HISTORICAL)
-            return ("manylinux_2_28_x86_64",)
-        if arch in {"aarch64", "arm64"}:
-            if detected_glibc is not None and detected_glibc < (2, 28):
-                raise ValueError(f"Linux glibc {detected_glibc[0]}.{detected_glibc[1]} is older than 2.28")
+            if arch in {"x86_64", "amd64"}:
+                if detected_glibc >= (2, 39):
+                    return ("manylinux_2_28_x86_64", HISTORICAL)
+                return ("manylinux_2_28_x86_64",)
             return ("manylinux_2_28_aarch64",)
     elif os_name in {"win32", "cygwin", "msys"}:
         if arch in {"amd64", "x86_64"}:
@@ -340,7 +499,7 @@ def select_target(
     platform_tag: str | None = None,
     sys_platform: str | None = None,
     machine: str | None = None,
-    glibc: tuple[int, int] | None = None,
+    glibc: tuple[int, int] | None | _AutoGlibc = _AUTO_GLIBC,
     pyproject_path: Path = ROOT / "pyproject.toml",
 ) -> dict[str, Any]:
     validated = validate_manifest(manifest, pyproject_path=pyproject_path)
@@ -360,37 +519,196 @@ def select_target(
     raise LookupError(f"no wheel in manifest for {', '.join(tried)}; available: {sorted(validated)}")
 
 
+def verify_sha256_sidecar(
+    wheel_path: Path,
+    expected_sha256: str,
+    sidecar_path: Path | None = None,
+) -> Path:
+    path = sidecar_path if sidecar_path is not None else wheel_path.with_name(f"{wheel_path.name}.sha256")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    expected_line = f"{expected_sha256}  {wheel_path.name}"
+    if lines != [expected_line]:
+        raise ValueError(f"SHA-256 sidecar {path} disagrees with {expected_line!r}: {lines!r}")
+    return path
+
+
 def verify_release_metadata(
     release_json: Mapping[str, Any],
     record: Mapping[str, Any],
     *,
     expected_commit: str | None = None,
+    expected_tag: str | None = None,
+    require_d6_fields: bool = False,
 ) -> None:
+    rel_commit = release_json.get("commit")
+    if not isinstance(rel_commit, str) or not _COMMIT_RE.fullmatch(rel_commit):
+        raise ValueError(f"release.json has invalid commit: {rel_commit!r}")
     commit = expected_commit or record.get("commit")
-    if commit is not None and release_json.get("commit") != commit:
-        raise ValueError(f"release.json commit {release_json.get('commit')!r} differs from {commit!r}")
+    if commit is not None and rel_commit != commit:
+        raise ValueError(f"release.json commit {rel_commit!r} differs from {commit!r}")
+
+    rel_tag = release_json.get("tag")
+    valid_tags = {f"v{record['version']}", f"dry-run-v{record['version']}-{rel_commit}"}
+    if not isinstance(rel_tag, str) or rel_tag not in valid_tags:
+        raise ValueError(
+            f"release.json tag {rel_tag!r} does not match version {record['version']!r} and commit {rel_commit!r}"
+        )
+    if expected_tag is not None and rel_tag != expected_tag:
+        raise ValueError(f"release.json tag {rel_tag!r} differs from expected tag {expected_tag!r}")
+
     wheels = release_json.get("wheels")
-    key = f"{record['version']}/{record['abi']}/{record['platform']}"
-    if isinstance(wheels, Mapping):
-        if key not in wheels:
-            raise ValueError(f"release.json missing wheel target {key}")
-        entry = wheels[key]
-        if (entry.get("wheel"), entry.get("sha256"), sorted(entry.get("tags", []))) != (
-            record["wheel"],
-            record["sha256"],
-            sorted(record["tags"]),
-        ):
-            raise ValueError(f"release.json entry for {key} differs from expected record")
-        return
-    if isinstance(wheels, list):
-        matches = [row for row in wheels if isinstance(row, Mapping) and row.get("wheel") == record["wheel"]]
-        if len(matches) != 1:
-            raise ValueError(f"release.json missing unique wheel entry for {record['wheel']}")
-        entry = matches[0]
-        if entry.get("sha256") != record["sha256"] or sorted(entry.get("tags", [])) != sorted(record["tags"]):
-            raise ValueError(f"release.json entry for {record['wheel']} differs from expected record")
-        return
-    raise ValueError("release.json has no valid wheels inventory")
+    if not isinstance(wheels, list) or not wheels:
+        raise ValueError("release.json wheels inventory must be a non-empty list")
+
+    seen_names: set[str] = set()
+    for row in wheels:
+        if not isinstance(row, Mapping) or not isinstance(row.get("wheel"), str):
+            raise TypeError("release.json wheels list contains an invalid entry")
+        if row["wheel"] in seen_names:
+            raise ValueError(f"release.json has duplicate wheel entry {row['wheel']!r}")
+        seen_names.add(row["wheel"])
+
+    matches = [row for row in wheels if row["wheel"] == record["wheel"]]
+    if len(matches) != 1:
+        raise ValueError(f"release.json missing unique wheel entry for {record['wheel']}")
+    entry = matches[0]
+    tags = entry.get("tags")
+    if (
+        entry.get("sha256") != record["sha256"]
+        or not isinstance(tags, list)
+        or not all(isinstance(t, str) for t in tags)
+        or sorted(tags) != sorted(record["tags"])
+    ):
+        raise ValueError(f"release.json entry for {record['wheel']} differs from expected record")
+
+    normalized = normalize_wheel_target(entry["wheel"], tags)
+    if (normalized["version"], normalized["abi"], normalized["platform"]) != (
+        record["version"],
+        record["abi"],
+        record["platform"],
+    ):
+        raise ValueError(f"release.json entry {record['wheel']} does not normalize to expected target")
+
+    has_d6_fields = require_d6_fields or any(
+        any(field in row for field in ("version", "abi", "platform")) for row in wheels
+    )
+    if has_d6_fields:
+        for field in ("version", "abi", "platform"):
+            if entry.get(field) != record[field]:
+                raise ValueError(
+                    f"release.json entry {record['wheel']} field {field}={entry.get(field)!r} "
+                    f"differs from {record[field]!r}"
+                )
+
+
+def verify_manifest_release(
+    manifest: Mapping[str, Any],
+    release_json: Mapping[str, Any],
+    *,
+    complete: bool = False,
+    expected_tag: str | None = None,
+    peeled_commit: str | None = None,
+    github_release: Mapping[str, Any] | None = None,
+    assets_dir: Path | None = None,
+    pyproject_path: Path = ROOT / "pyproject.toml",
+) -> dict[str, dict[str, Any]]:
+    """Cross-check a D1 wheels.json manifest against release.json, GitHub release assets, and peeled tag."""
+    validated = validate_manifest(manifest, complete=complete, pyproject_path=pyproject_path)
+    wheels_list = release_json.get("wheels")
+    if not isinstance(wheels_list, list) or len(wheels_list) != len(validated):
+        raise ValueError(
+            f"release.json wheel count ({len(wheels_list) if isinstance(wheels_list, list) else 'invalid'}) "
+            f"differs from manifest ({len(validated)})"
+        )
+    for row in validated.values():
+        if row.get("commit") is None:
+            raise ValueError(f"manifest entry {row['wheel']} is missing source commit")
+        verify_release_metadata(
+            release_json,
+            row,
+            expected_tag=expected_tag,
+            require_d6_fields=complete,
+        )
+
+    rel_commit = release_json["commit"]
+    rel_tag = release_json["tag"]
+    if peeled_commit is not None and (not _COMMIT_RE.fullmatch(peeled_commit) or peeled_commit != rel_commit):
+        raise ValueError(f"peeled git tag commit {peeled_commit!r} differs from release.json commit {rel_commit!r}")
+
+    if github_release is not None:
+        gh_tag = github_release.get("tagName") if "tagName" in github_release else github_release.get("tag_name")
+        if gh_tag != rel_tag:
+            raise ValueError(f"GitHub release tag {gh_tag!r} differs from release.json tag {rel_tag!r}")
+        is_draft = github_release.get("isDraft") if "isDraft" in github_release else github_release.get("draft")
+        if rel_tag.startswith("v"):
+            if is_draft is not False:
+                raise ValueError(f"published v* release {rel_tag!r} cannot be a draft (isDraft={is_draft!r})")
+            if peeled_commit is None:
+                raise ValueError(f"published v* release {rel_tag!r} requires peeled tag commit verification")
+        else:
+            target = (
+                github_release.get("targetCommitish")
+                if "targetCommitish" in github_release
+                else github_release.get("target_commitish")
+            )
+            if isinstance(target, str) and _COMMIT_RE.fullmatch(target) and target != rel_commit:
+                raise ValueError(f"draft release targetCommitish {target!r} differs from {rel_commit!r}")
+
+        raw_assets = github_release.get("assets")
+        if not isinstance(raw_assets, list) or not raw_assets:
+            raise ValueError("GitHub release metadata is missing assets list")
+        gh_assets: dict[str, str | None] = {}
+        for item in raw_assets:
+            if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
+                raise TypeError("invalid GitHub release asset record")
+            gh_assets[item["name"]] = item.get("digest")
+
+        for row in validated.values():
+            wheel_name = row["wheel"]
+            want_wheel_digest = f"sha256:{row['sha256']}"
+            if gh_assets.get(wheel_name) != want_wheel_digest:
+                raise ValueError(
+                    f"GitHub asset digest for {wheel_name} is {gh_assets.get(wheel_name)!r}, "
+                    f"expected {want_wheel_digest!r}"
+                )
+            sidecar_name = f"{wheel_name}.sha256"
+            sidecar_sha = hashlib.sha256(f"{row['sha256']}  {wheel_name}\n".encode()).hexdigest()
+            want_sidecar_digest = f"sha256:{sidecar_sha}"
+            if gh_assets.get(sidecar_name) != want_sidecar_digest:
+                raise ValueError(
+                    f"GitHub asset digest for {sidecar_name} is {gh_assets.get(sidecar_name)!r}, "
+                    f"expected {want_sidecar_digest!r}"
+                )
+
+        if assets_dir is not None:
+            for meta_file in ("wheels.json", "release.json"):
+                meta_path = assets_dir / meta_file
+                if not meta_path.is_file():
+                    raise FileNotFoundError(meta_path)
+                want_digest = f"sha256:{_file_sha256(meta_path)}"
+                if gh_assets.get(meta_file) != want_digest:
+                    raise ValueError(
+                        f"GitHub asset digest for {meta_file} is {gh_assets.get(meta_file)!r}, "
+                        f"expected {want_digest!r}"
+                    )
+
+    if assets_dir is not None:
+        for key, row in validated.items():
+            whl_path = assets_dir / row["wheel"]
+            if whl_path.is_file():
+                verify_wheel(
+                    whl_path,
+                    validated,
+                    expected_key=key,
+                    release_json=release_json,
+                    expected_tag=expected_tag,
+                    require_sidecar=True,
+                    pyproject_path=pyproject_path,
+                )
+
+    return validated
 
 
 def verify_wheel(
@@ -399,6 +717,9 @@ def verify_wheel(
     *,
     expected_key: str | None = None,
     release_json: Mapping[str, Any] | None = None,
+    expected_tag: str | None = None,
+    sidecar_path: Path | None = None,
+    require_sidecar: bool = False,
     pyproject_path: Path = ROOT / "pyproject.toml",
 ) -> dict[str, Any]:
     validated = validate_manifest(manifest, pyproject_path=pyproject_path)
@@ -414,11 +735,99 @@ def verify_wheel(
         raise ValueError(
             f"SHA-256 digest mismatch for {wheel_path.name}: got {actual['sha256']}, expected {expected['sha256']}"
         )
+    if sidecar_path is not None or require_sidecar:
+        verify_sha256_sidecar(wheel_path, expected["sha256"], sidecar_path)
     if release_json is not None:
-        verify_release_metadata(release_json, expected)
+        verify_release_metadata(release_json, expected, expected_tag=expected_tag)
     result = dict(expected)
     result["key"] = actual["key"]
     return result
+
+
+def verify_conda_packages(
+    subdir: Path,
+    *,
+    platform: str,
+    python_version: str | None = None,
+    pyproject_path: Path = ROOT / "pyproject.toml",
+) -> dict[str, Any]:
+    """Verify an Engine D5/D6 Conda subdir's packages.json, SHA256SUMS, and .conda archives."""
+    if platform not in CONDA_PLATFORMS:
+        raise ValueError(f"unsupported Conda platform {platform!r}; expected one of {CONDA_PLATFORMS}")
+    packages_path = subdir / "packages.json"
+    sums_path = subdir / "SHA256SUMS"
+    if not packages_path.is_file() or not sums_path.is_file():
+        raise FileNotFoundError(f"expected packages.json and SHA256SUMS in {subdir}")
+
+    rows = json.loads(packages_path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not all(isinstance(r, Mapping) for r in rows):
+        raise ValueError(f"invalid packages.json structure in {subdir}")
+    found_pythons = sorted(str(r.get("python")) for r in rows)
+    if found_pythons != sorted(PYTHONS):
+        raise ValueError(f"incomplete or duplicate Conda Python variants for {platform}: {found_pythons}")
+
+    filenames = [r.get("filename") for r in rows]
+    if not all(isinstance(name, str) for name in filenames) or len(set(filenames)) != len(filenames):
+        raise ValueError(f"duplicate or invalid Conda filenames in {packages_path}")
+
+    actual_files = {p.name for p in subdir.iterdir()}
+    expected_files = {"packages.json", "SHA256SUMS", *(str(name) for name in filenames)}
+    if actual_files != expected_files:
+        missing = sorted(expected_files - actual_files)
+        unexpected = sorted(actual_files - expected_files)
+        raise ValueError(f"unexpected Conda artifact layout for {platform}: missing={missing}, unexpected={unexpected}")
+
+    sums_map: dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        if not match:
+            raise ValueError(f"malformed SHA256SUMS line in {sums_path}: {line!r}")
+        sha, name = match.groups()
+        if name in sums_map:
+            raise ValueError(f"duplicate filename {name!r} in {sums_path}")
+        sums_map[name] = sha
+
+    validated_rows: list[dict[str, Any]] = []
+    identities: set[tuple[str, str, str, str]] = set()
+    for row in rows:
+        version = row.get("version")
+        if not isinstance(version, str) or not engine_version_compatible(version, pyproject_path):
+            raise ValueError(f"Conda package version {version!r} is incompatible with {pyproject_path}")
+        py = str(row["python"])
+        digits = py.replace(".", "")
+        name = str(row["filename"])
+        if not re.fullmatch(rf"epcsaft-{re.escape(version)}-py{digits}h[\w.-]+\.conda", name):
+            raise ValueError(f"incorrect Conda package filename for Python {py}: {name}")
+        if row.get("platform") != platform:
+            raise ValueError(f"Conda package {name} platform {row.get('platform')!r} != {platform!r}")
+        revision = row.get("revision")
+        if not isinstance(revision, str) or not (_COMMIT_RE.fullmatch(revision) or revision == f"v{version}"):
+            raise ValueError(f"Conda package {name} has invalid source revision {revision!r}")
+        archive_sha = row.get("archive_sha256")
+        if not isinstance(archive_sha, str) or not _SHA256_RE.fullmatch(archive_sha):
+            raise ValueError(f"Conda package {name} has invalid archive_sha256 {archive_sha!r}")
+        pkg_sha = row.get("sha256")
+        if not isinstance(pkg_sha, str) or not _SHA256_RE.fullmatch(pkg_sha):
+            raise ValueError(f"Conda package {name} has invalid sha256 {pkg_sha!r}")
+        if sums_map.get(name) != pkg_sha:
+            raise ValueError(f"SHA256SUMS entry for {name} ({sums_map.get(name)!r}) != packages.json ({pkg_sha!r})")
+        actual_sha = _file_sha256(subdir / name)
+        if actual_sha != pkg_sha:
+            raise ValueError(f"Conda archive digest mismatch for {name}: got {actual_sha}, expected {pkg_sha}")
+        identities.add((version, platform, revision, archive_sha))
+        validated_rows.append(dict(row))
+
+    if set(sums_map) != {r["filename"] for r in validated_rows}:
+        raise ValueError(f"SHA256SUMS filenames {sorted(sums_map)} disagree with packages.json")
+    if len(identities) != 1:
+        raise ValueError(f"mixed Conda source identities for {platform}: {sorted(identities)}")
+
+    if python_version is not None:
+        abi = host_abi(python_version)
+        want_py = f"{abi[2]}.{abi[3:]}"
+        selected = next(r for r in validated_rows if r["python"] == want_py)
+        return selected
+    return {"platform": platform, "packages": validated_rows}
 
 
 def resolve_release(pin: Mapping[str, Any], selector: str = "current") -> tuple[str, dict[str, Any]]:
@@ -435,20 +844,25 @@ def resolve_release(pin: Mapping[str, Any], selector: str = "current") -> tuple[
     return version, releases[version]
 
 
-def _cli() -> int:
+def _cli(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_manifest = sub.add_parser("verify-manifest", help="validate engine-pin.json or a D1 wheels.json manifest")
     p_manifest.add_argument("--pin", type=Path, default=ROOT / "engine-pin.json")
     p_manifest.add_argument("--manifest", type=Path, help="external D1 wheels.json manifest")
+    p_manifest.add_argument("--release-json", type=Path, help="optional release.json to cross-check against --manifest")
+    p_manifest.add_argument("--expected-tag", help="required release.json tag (vX.Y.Z or dry-run-vX.Y.Z-<sha>)")
+    p_manifest.add_argument("--peeled-commit", help="peeled git commit SHA for a published v* tag")
+    p_manifest.add_argument("--github-release", type=Path, help="GitHub release JSON metadata with asset digests")
+    p_manifest.add_argument("--assets-dir", type=Path, help="directory containing downloaded candidate assets")
     p_manifest.add_argument("--complete", action="store_true", help="require all 15 public wheel targets")
 
     p_resolve = sub.add_parser("resolve", help="resolve a release or candidate target record")
     p_resolve.add_argument("--pin", type=Path, default=ROOT / "engine-pin.json")
     p_resolve.add_argument("--release", default="current", help="current, floor, replay, or version/tag")
     p_resolve.add_argument("--manifest", type=Path, help="external D1 wheels.json manifest")
-    p_resolve.add_argument("--abi", help="CPython ABI or version (cp312, 3.12, ...)")
+    p_resolve.add_argument("--abi", "--python", dest="abi", help="CPython ABI or version (cp312, 3.12, ...)")
     p_resolve.add_argument("--platform", help="normalized D1 platform")
     p_resolve.add_argument("--all-abis", action="store_true", help="resolve all ABIs available for the platform")
     p_resolve.add_argument("--source-only", action="store_true", help="resolve release tag and commit without a wheel")
@@ -460,11 +874,37 @@ def _cli() -> int:
     p_verify.add_argument("--manifest", type=Path)
     p_verify.add_argument("--target", help="required VERSION/ABI/PLATFORM key")
     p_verify.add_argument("--release-json", type=Path, help="release.json sidecar to cross-check")
+    p_verify.add_argument("--expected-tag", help="required tag in release.json")
+    p_verify.add_argument("--sidecar", type=Path, help="explicit .whl.sha256 sidecar path")
+    p_verify.add_argument("--require-sidecar", action="store_true", help="require matching <wheel>.sha256 sidecar")
 
-    args = parser.parse_args()
+    p_conda = sub.add_parser("verify-conda", help="verify a D5/D6 Conda platform artifact directory")
+    p_conda.add_argument("subdir", type=Path)
+    p_conda.add_argument("--platform", choices=CONDA_PLATFORMS, required=True)
+    p_conda.add_argument("--abi", "--python", dest="python_version", help="select verified record for Python version")
+
+    args = parser.parse_args(argv)
     if args.command == "verify-manifest":
         if args.manifest is not None:
-            records = validate_manifest(json.loads(args.manifest.read_text(encoding="utf-8")), complete=args.complete)
+            raw_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            if args.release_json is not None:
+                rel_json = json.loads(args.release_json.read_text(encoding="utf-8"))
+                gh_rel = (
+                    json.loads(args.github_release.read_text(encoding="utf-8"))
+                    if args.github_release is not None
+                    else None
+                )
+                records = verify_manifest_release(
+                    raw_manifest,
+                    rel_json,
+                    complete=args.complete,
+                    expected_tag=args.expected_tag,
+                    peeled_commit=args.peeled_commit,
+                    github_release=gh_rel,
+                    assets_dir=args.assets_dir,
+                )
+            else:
+                records = validate_manifest(raw_manifest, complete=args.complete)
             print(f"Verified D1 manifest {args.manifest} ({len(records)} targets)")
         else:
             pin = load_pin(args.pin)
@@ -526,17 +966,37 @@ def _cli() -> int:
         return 0
 
     if args.command == "verify-wheel":
+        expected_tag = args.expected_tag
         if args.manifest is not None:
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         else:
             pin = load_pin(args.pin)
             _, rel = resolve_release(pin, args.release)
             manifest = rel["wheels"]
+            if expected_tag is None:
+                expected_tag = rel["tag"]
         rel_json = (
             json.loads(args.release_json.read_text(encoding="utf-8")) if args.release_json is not None else None
         )
-        checked = verify_wheel(args.wheel, manifest, expected_key=args.target, release_json=rel_json)
+        checked = verify_wheel(
+            args.wheel,
+            manifest,
+            expected_key=args.target,
+            release_json=rel_json,
+            expected_tag=expected_tag,
+            sidecar_path=args.sidecar,
+            require_sidecar=args.require_sidecar,
+        )
         print(f"Verified {args.wheel.name} ({checked['key']}, sha256={checked['sha256']})")
+        return 0
+
+    if args.command == "verify-conda":
+        result = verify_conda_packages(
+            args.subdir,
+            platform=args.platform,
+            python_version=args.python_version,
+        )
+        print(json.dumps(result))
         return 0
 
     return 1

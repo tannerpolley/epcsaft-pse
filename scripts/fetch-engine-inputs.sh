@@ -63,14 +63,29 @@ if (( ! source_only )); then
             exit 2
         fi
         cp -- "$manifest" "$download/wheels.json"
+        assets=(wheels.json)
+        release_json_args=()
+        if [[ -f "$wheels_dir/release.json" ]]; then
+            cp -- "$wheels_dir/release.json" "$download/release.json"
+            release_json_args+=(--release-json "$download/release.json")
+            assets+=(release.json)
+        fi
         for row in "${wheel_rows[@]}"; do
             key=$(jq -er '.key' <<<"$row")
             wheel=$(jq -er '.wheel' <<<"$row")
             cp -- "$wheels_dir/$wheel" "$download/$wheel"
+            assets+=("$wheel")
+            sidecar_args=()
+            if [[ -f "$wheels_dir/$wheel.sha256" ]]; then
+                cp -- "$wheels_dir/$wheel.sha256" "$download/$wheel.sha256"
+                sidecar_args+=(--sidecar "$download/$wheel.sha256")
+                assets+=("$wheel.sha256")
+            fi
             "$python_bin" scripts/engine_pin.py verify-wheel "$download/$wheel" \
-                --manifest "$download/wheels.json" --target "$key"
+                --manifest "$download/wheels.json" --target "$key" \
+                "${release_json_args[@]}" "${sidecar_args[@]}"
         done
-        for asset in wheels.json $(jq -er '.wheels[].wheel' <<<"$resolved"); do
+        for asset in "${assets[@]}"; do
             if [[ -e "$wheel_dir/$asset" ]]; then
                 cmp -- "$download/$asset" "$wheel_dir/$asset"
             else
@@ -90,11 +105,12 @@ if (( ! source_only )); then
             key=$(jq -er '.key' <<<"$row")
             wheel=$(jq -er '.wheel' <<<"$row")
             sha256=$(jq -er '.sha256' <<<"$row")
-            printf '%s  %s\n' "$sha256" "$wheel" | cmp - "$download/$wheel.sha256"
             jq -e --arg wheel "$wheel" --arg digest "sha256:$sha256" \
                 'any(.assets[]; .name == $wheel and .digest == $digest)' <<<"$release_api" >/dev/null
             "$python_bin" scripts/engine_pin.py verify-wheel "$download/$wheel" \
-                --release "$release" --target "$key" --release-json "$download/release.json"
+                --release "$release" --target "$key" \
+                --release-json "$download/release.json" \
+                --sidecar "$download/$wheel.sha256"
         done
 
         assets=(release.json)

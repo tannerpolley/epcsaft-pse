@@ -20,7 +20,7 @@ Engine 0.2.2 with Conda and the interface with pip on Linux (`linux-64`) or
 Windows (`win-64`):
 
 ```sh
-conda create -n epcsaft -c conda-forge -c tannerwpolley python=3.13 epcsaft=0.2.2
+conda create -n epcsaft -c tannerwpolley -c conda-forge python=3.13 epcsaft=0.2.2
 conda activate epcsaft
 pip install epcsaft-pse==0.3.0
 ```
@@ -591,7 +591,7 @@ all three extras for the full test suite. For optional-framework environments,
 `watertap`, `prommis` and `reaktoro` remain separately resolvable (for example
 `uv sync --locked --no-dev --extra prommis`). IDAES supplies the Ipopt executable
 and the PyNumero ASL library. The CI `optional-extras` job builds isolated
-`base`, `watertap` and `prommis` environments and runs
+`base`, `watertap`, `reaktoro` and `prommis` environments and runs
 `scripts/check_optional_extras.py`; a base import never qualifies optional
 solvers.
 
@@ -600,11 +600,13 @@ clean-environment joint installs (`pip check`, installed provenance, native ASL
 `fgh=2` evaluation, and `EpcsaftBlock` initialization and audit). Routine CI
 runs the `0.2.2` wheel floor across CPython 3.12, 3.13 and 3.14 alongside the
 released (`2.13.0`) and pinned (`ebea0f54`) IDAES full-dependency jobs and
-`optional-extras`. When candidate or release Engine artifacts are supplied to
-CI, `candidate-wheels` checks all 15 `epcsaft[idaes]` + `epcsaft-pse` pairs
-(CPython 3.12–3.14 × five wheel platforms) and `candidate-conda` checks all
-four Conda platforms (`linux-64`, `win-64`, `osx-arm64`, `osx-64`) with the
-Conda Engine retained.
+`optional-extras`. When candidate or release Engine artifacts are supplied via
+`workflow_dispatch` or `workflow_call` (using a least-privilege read-only
+`ENGINE_CANDIDATE_TOKEN` for cross-repository Actions `release-assets` /
+`conda-packages-*` runs or `dry-run-v*` draft releases), `candidate-wheels`
+checks all 15 `epcsaft[idaes]` + `epcsaft-pse` pairs (CPython 3.12–3.14 × five
+wheel platforms) and `candidate-conda` checks all four Conda platforms
+(`linux-64`, `win-64`, `osx-arm64`, `osx-64`) with the Conda Engine retained.
 
 The full-dependency job also runs on the pinned phase-routing IDAES
 (`uv pip install --no-deps "idaes-pse @ git+https://github.com/tannerpolley/idaes-pse@ebea0f5442c8339d2732a30cf125d43329e43f08"`).
