@@ -502,6 +502,9 @@ rates can pass the state check and fail the steady check. The coupled solver
 calls `check_dynamic_contactor(m)` before solving. Call it directly before
 using another solver. A changed grid, missing backward differences, inactive
 closures or balances, or altered initial conditions require correction.
+A boundary or side-feed species fixed at zero when attached is omitted
+from the inlet enthalpy record. Rebuild the contactor before unfixing
+that flow or specifying a nonzero value at that time point.
 
 Each stage uses the Engine split of its inventory at its own T and P.
 The phase volumes sum to V. The stored energy is **U = H − P V**, with

@@ -21,6 +21,7 @@ from test_mscontactor_solids import _snapshot
 
 from epcsaft_pse import (
     adapt_mscontactor,
+    check_dynamic_contactor,
     get_coupled_cyipopt_solver,
     mscontactor_reactions,
 )
@@ -430,3 +431,26 @@ def test_grid_and_start_guard(vessel: Vessel) -> None:
         fixed.unfix()
         with pytest.raises(ValueError, match="initial"):
             solver.solve(m)
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_structural_inlet_zero_requires_rebuild(vessel: Vessel, side: bool) -> None:
+    m, args = _unit(vessel, stages=2 if side else 1)
+    stream = next(iter(vessel.feeds))
+    unit = m.fs.unit
+    state = getattr(unit, stream + "_side_stream_state")[5, 1] if side else getattr(unit, stream + "_inlet_state")[5]
+    species = min(vessel.case.feed, key=lambda j: state.flow[j].value)
+    flow = state.flow[species]
+    nominal = flow.value
+    flow.fix(0)
+    adapt_mscontactor(unit, **args)
+    _discretize(m)
+    solver = get_coupled_cyipopt_solver(m)
+    check_dynamic_contactor(m)
+    flow.fix(nominal)
+    with pytest.raises(ValueError, match="rebuild"):
+        solver.solve(m)
+    flow.fix(0)
+    flow.unfix()
+    with pytest.raises(ValueError, match="rebuild"):
+        solver.solve(m)

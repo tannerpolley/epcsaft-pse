@@ -81,6 +81,9 @@ def check_dynamic_contactor(model: Any) -> None:
             or any(not row.active for row in b.component_data_objects(p.Constraint))
         ):
             raise ValueError("Inactive dynamic contactor closure or balance")
+        for label, term in b._zero_inlets:
+            if not p.is_fixed(term) or p.value(term) != 0:
+                raise ValueError(f"{label} must remain fixed at zero for inlet enthalpy, rebuild the contactor")
         fixed, free = b._start
         if any(not v.fixed or v.value != x for v, x in fixed) or any(v.fixed for v in free):
             raise ValueError("Dynamic contactor initial conditions changed")
@@ -245,17 +248,25 @@ def attach_dynamics(
     precheck_energy_inlets(list(boundary), boundary, phases=phases, names=names, molar_masses=molar_masses)
     outgoing = {}
     initial_outlets: list[Any] = []
+    b._zero_inlets = []
     seconds = p.value(u.convert(1 * tu, u.s))
     for t in time:
         # Seed each split from total boundary throughput, independent of stream direction.
-        throughput = sum(
-            p.value(to_molar_flow(st.get_material_flow_terms(phases[s], j), j, molar_masses))
+        feeds = (
+            (st, j, to_molar_flow(st.get_material_flow_terms(phases[s], j), j, molar_masses))
             for e in elements
             for s, (inlet, _, side) in boundary[t, e].items()
             for st in (inlet, side)
             if st is not None
             for j in components[s]
         )
+        throughput = 0.0
+        for st, j, term in feeds:
+            flow = p.value(term)
+            throughput += flow
+            if flow == 0:
+                # The inlet enthalpy record omits fixed zero species.
+                b._zero_inlets.append((f"{st.name} {j}", term))
         for e in elements:
             g = b.stage[t, e]
             m, vol, temp, press = anchors[e]
