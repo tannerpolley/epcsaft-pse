@@ -161,12 +161,12 @@ def test_solid_branch(li: float) -> None:
         assert index == pytest.approx(2e-8 if present else 5e-9, abs=1e-10)
         if not present:
             assert report["index"] == pytest.approx(index, abs=1e-10)
-    _parity(m, cfg, li)
+    _parity(m, cfg, _feed(li))
 
 
-def _parity(m: Any, cfg: dict[str, Any], li: float) -> None:
+def _parity(m: Any, cfg: dict[str, Any], feed: dict[str, float]) -> None:
     model, unit = cfg["model"], m.fs.unit
-    feed = _feed(li)
+    li = feed[LI]
     problem = replace(cfg["problem"], feed=eq.Amounts(feed))
     # With zero Li the Engine removes its phase support and refuses a declared Li2CO3.
     result = eq.solve_equilibrium(model, problem if li else replace(problem, solids=[]))
@@ -179,6 +179,42 @@ def _parity(m: Any, cfg: dict[str, Any], li: float) -> None:
             actual = _mol_flow(st, j, unit.flow_basis, cfg["molar_masses"])
             expected = result.amounts[i] * result.phase_mole_fractions(i)[model.component_ids.index(j)]
             _assert_amount_parity(actual, expected, total)
+
+
+@pytest.mark.parametrize("li", [1, 2, 4])
+def test_zero_spectators_preserve_solid_branch(li: float) -> None:
+    m, cfg = _case(li)
+    unit = m.fs.unit
+    spectators = {K: 0.0, CL: 0.025} if li < 4 else {K: 0.0, NA: 0.0, CL: 0.0}
+    feed = _feed(li) | spectators
+    for j, n in spectators.items():
+        unit.liquid_inlet_state[0].flow[j].fix(n)
+    adapter = adapt_mscontactor(unit, **cfg, charge_tolerance=1e-10)
+    _solve_coupled(m)
+    _assert_square_full_rank(m)
+    _parity(m, cfg, feed)
+    report = adapter.audit()[0, 1]["solid"]
+    assert report["status"] == "passed", report
+    outlet = unit.liquid[0, 1].flow
+    assert all(outlet[j].value == 0 for j, n in spectators.items() if n == 0)
+    if li == 4:
+        assert report["removal"] > 0 and report["replay"] == "same"
+        return
+
+    problem = cfg["problem"]
+    pinned = replace(problem.solids[0], amount=eq.Pinned(0))
+    trial = eq.solve_equilibrium(cfg["model"], replace(problem, feed=eq.Amounts(feed), solids=[pinned]))
+    assert trial.success, trial.message
+    assert report["removal"] == 0
+    assert report["index"] == pytest.approx(log(10) * trial.solid_affinity_decades[0], abs=1e-10)
+    if li == 1:
+        outlet[CL].set_value(feed[CL] + 1e-8)
+        with pytest.raises(SaturationBranchError, match="Charge imbalance"):
+            check_solid_branches(m)
+    else:
+        outlet[LI].set_value(0)  # zero activity cannot excuse a negative eliminated chloride
+        with pytest.raises(SaturationBranchError, match="Negative eliminated weight"):
+            check_solid_branches(m)
 
 
 def test_countercurrent_with_liquid_side_feed() -> None:
@@ -200,7 +236,7 @@ def test_scaled_formula_balance_and_construction_package(mass: bool, package: bo
     _solve_coupled(m)
     _assert_square_full_rank(m)
     _closure(m, cfg, 4)
-    _parity(m, cfg, 4)
+    _parity(m, cfg, _feed(4))
     assert adapter.audit()[0, 1]["solid"]["replay"] == "same"
 
 
@@ -252,6 +288,30 @@ def test_admission_before_native_or_mutation(monkeypatch: pytest.MonkeyPatch) ->
     inlet.flow[C].fix(1)
     with pytest.raises(ValueError, match="Negative eliminated weight"):
         adapt_mscontactor(unit, **cfg)
+
+
+def test_solid_formula_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    m, cfg = _case(1)
+    unit, problem = m.fs.unit, cfg["problem"]
+    before = _snapshot(unit)
+    monkeypatch.setattr(eq, "solve_equilibrium", lambda *args: pytest.fail("premature native solve"))
+    for formula in ({LI: -2, C: -1}, {}, {LI: 0}, {LI: inf}, {LI: float("nan")}):
+        invalid = replace(problem, solids=[replace(problem.solids[0], formula=formula)])
+        with pytest.raises(ValueError, match="formula"):
+            mscontactor_reactions(invalid)
+        with pytest.raises(ValueError, match="formula"):
+            adapt_mscontactor(unit, **(cfg | {"problem": invalid}))
+    assert _snapshot(unit) == before
+
+    _move(unit, 0)
+    before = _snapshot(unit)
+    charged = replace(problem, solids=[replace(problem.solids[0], formula={LI: 1, C: 1})])
+    assert mscontactor_reactions(problem) == mscontactor_reactions(replace(problem, solids=[]))
+    with pytest.raises(ValueError, match="charge neutral"):
+        mscontactor_reactions(charged, model=cfg["model"])
+    with pytest.raises(ValueError, match="charge neutral"):
+        adapt_mscontactor(unit, **(cfg | {"problem": charged}))
+    assert _snapshot(unit) == before
 
 
 def test_refusals_preserve_both_native_messages_and_unit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,7 +415,7 @@ def test_moved_feeds_and_read_only_replay(monkeypatch: pytest.MonkeyPatch) -> No
     assert _snapshot(unit) == before
     monkeypatch.setattr(eq, "solve_equilibrium", no_suppressed)
     _solve_coupled(m)
-    _parity(m, cfg, 6)
+    _parity(m, cfg, _feed(6))
     stage = adapter.stages[0, 1]
     assert stage.solid_removal.value == pytest.approx(1.98372789, rel=1e-8)
     unit.gas[0, 1].flow[GAS].set_value(0.1)

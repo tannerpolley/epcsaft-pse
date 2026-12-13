@@ -357,9 +357,13 @@ A disagreement identifies the affected phase and component.
 ### Isothermal vapor–liquid stages with solid removal
 
 Declare one `Free()` solid in the Engine problem, with a ln K(T) correlation,
-a neutral reference and all formula species in the liquid support. Use
-`energy=False`. Each `stage.solid_removal` is the rate in mol/s of formula
-units leaving that stage. For a dissolution coefficient νᵢ, the liquid balance
+a neutral reference and all nonzero formula species in the liquid support.
+Dissolution coefficients must be finite and nonnegative, with at least one
+positive coefficient. The adapter checks that the formula is charge neutral
+against the model before selecting a branch. Use `energy=False`.
+
+Each `stage.solid_removal` is the rate in mol/s of formula units leaving
+that stage. For a dissolution coefficient νᵢ, the liquid balance
 loses νᵢ times this rate, multiplied by the species molar mass Mᵢ on mass
 ports. The solid contributes only this sink, including for a species shared
 with the vapor. Use the same reaction package with or without the solid.

@@ -171,5 +171,8 @@ def map_composition(model: Mixture, config: Any) -> tuple[Composition, list[Any]
             floor_variables.append(expr)
     weights = dict(supplied)
     if ion is not None:
-        weights[ion] = sum(a * supplied[k] for k, a in elimination_coefficients(charges, ion).items())
+        # Match ASL's sequential charge sum even for numeric inputs (Python sum compensates).
+        weights[ion] = 0.0
+        for k, a in elimination_coefficients(charges, ion).items():
+            weights[ion] = weights[ion] + a * supplied[k]
     return Composition(keys, supplied, weights, charges, ion), floor_variables
