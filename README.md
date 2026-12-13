@@ -293,8 +293,8 @@ PrOMMiS `Precipitator` linked to an equilibrium state.
 ## MSContactor equilibrium stages
 
 Use two steady-state liquid–liquid or vapor–liquid streams with distinct
-property-package phases on either `MaterialFlowBasis.molar` or
-`MaterialFlowBasis.mass`. Disable both stream energy balances and enable a
+property-package phases and at least one boundary feed. Use either
+`MaterialFlowBasis.molar` or `MaterialFlowBasis.mass`. Disable both stream energy balances and enable a
 pressure balance on at most one stream (which must carry a feed). When one
 stream owns the stage pressure balance, omit the adapter's `pressure` argument
 and specify any pressure change on the contactor. With both pressure balances
@@ -354,30 +354,53 @@ The audit returns the native charge, cold-solve and stability checks per
 element, plus actual and callback mol/s for each balance-determined outlet.
 A disagreement identifies the affected phase and component.
 
-### Non-isothermal stages (`energy=True`, nonreactive)
+### Non-isothermal stages (`energy=True`)
 
-`adapt_mscontactor(..., energy=True)` frees each stage temperature (the aqueous
-outlet temperature, started at `temperature`) and adds `stage.heat_duty` (W),
-fixed at 0 for an adiabatic stage. The streams keep `has_energy_balance=False`,
-because the Engine owns one enthalpy basis. Each stage closes
+`adapt_mscontactor(..., energy=True)` frees each stage temperature (the primary
+liquid outlet temperature, started at `temperature`) and adds `stage.heat_duty`
+(W), fixed at 0 for an adiabatic stage. Both molar and mass stream flow bases
+are supported on nonreactive LL/VL stages and reactive VL stages. The streams
+keep `has_energy_balance=False`, because the Engine owns one `SystemEnthalpy`
+basis across all admitted inlets, side feeds and outlets, with `heat_duty`
+counted once:
 
-Σ_inlets Σ_j n_j h_row1(T_in, P_in, x_in) + heat_duty = system_enthalpy(T, P, stage feed),
+Σ_inlets H_in + heat_duty = system_enthalpy(T, P, stage feed),
 
-where h_row1 is the Engine liquid molar enthalpy of each inlet or side stream at
-its own temperature, pressure and composition, and `stage.system_enthalpy` is the
-stage record's equilibrium enthalpy. For two nonreactive liquids the two bases
-agree exactly (Engine G3). The model needs thermochemistry; without it the
-Engine refuses the enthalpy rows. Fix a stage temperature and free its
-`heat_duty` to compute the duty of an isothermal stage.
+where `stage.system_enthalpy` is the stage record's equilibrium system enthalpy
+(without an added reaction-heat term or arbitrary phase enthalpy split). Fix a
+stage temperature after attachment and free its `heat_duty` to compute the duty
+of an isothermal stage. The model needs thermochemistry on every required
+species; a missing inlet or stage caloric basis refuses attachment.
 
-Each inlet uses the full model record with absent or zero-fixed species passed
-as the constant 0 (a structural zero), so inlet temperature, pressure and neutral
-flows can stay live. A free species initialized at exact 0 is refused, as is a
-partially populated electrolyte inlet that combines a structurally zero ion with a
-live ion, because a live composition derivative at zero ion support fails in the
-Engine (G1, tannerpolley/epcsaft#516). Seed present species strictly positive, or
-fix ions on partially populated electrolyte feeds. Reactive stages (S4c-2) are not
-supported yet.
+- On nonreactive liquid streams, H_in = Σ_j n_j h_row1(T_in, P_in, x_in) on the
+  liquid record, which matches `SystemEnthalpy` (Engine G3).
+- On vapor streams, H_in evaluates the compatible neutral vapor record for the
+  declared vapor support on `phase="vapor"`, avoiding a two-phase branch on a
+  single-phase gas.
+- On reactive VL stages, boundary and side liquid feeds must have fixed positive
+  temperature and pressure and fixed nonnegative species flows with positive
+  total flow, electroneutrality within `charge_tolerance`, and nonnegative
+  eliminated counter-ion weight. Their validated electroneutral weights map
+  directly to native `eq.Amounts` for single-phase reactive liquid
+  `SystemEnthalpy` at attachment, admitting fixed zero-inventory species (such
+  as unloaded lean amine with zero liquid CO₂) and conserved spectator ions
+  balanced by their counter-ions without introducing live zero ASL controls.
+  `check_reactive_inlets` verifies read-only before coupled solves that fixed
+  temperature, pressure, electroneutrality and all inlet weights and flows
+  remain unmutated. Interstage reactive liquid streams close through the
+  upstream stage's `system_enthalpy − H_vapor` (refusing any free interstage
+  species initialized at exact 0 under G1) so no vanishing vapor phase is
+  evaluated on a two-phase branch.
+
+Absent or zero-fixed species on property-mode inlets enter as the constant 0 (a
+structural zero), while a present free species initialized at exact 0 or a
+partially populated electrolyte inlet combining a structurally zero ion with a
+live ion is refused (Engine G1, tannerpolley/epcsaft#516). The vendored MEA
+reactive VL stage check verifies the declared L+V adapter topology only:
+provider-source `DomainWarning` messages remain visible, and unrestricted
+stability reports a descending second-liquid trial (~98.9 wt% unloaded-basis
+MEA, outside the 30 wt% qualification). Reactive two-liquid stage energy
+(S4c-2) remains deferred.
 
 ## Coupled cyipopt solves
 
@@ -397,8 +420,9 @@ default tolerance of 1e-8. It preserves positive ion bounds, disables Ipopt’s
 acceptable-level termination, forwards full or partial Pyomo `scaling_factor`
 suffixes to cyipopt `user-scaling`, and registers the Engine ASL library alongside
 existing libraries. Its solve first runs the read-only
-`check_activity_reference(m)` and `check_enthalpy_consumers(m)`, and afterwards
-the read-only `check_saturation_branch(m)`.
+`check_activity_reference(m)`, `check_enthalpy_consumers(m)` and
+`check_reactive_inlets(m)`, and afterwards the read-only
+`check_saturation_branch(m)`.
 
 Use the same derivative order for every active EpcsaftBlock. The helper selects
 exact Hessians for `derivatives="exact"` and limited-memory for

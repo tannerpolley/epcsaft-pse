@@ -10,15 +10,19 @@ from dataclasses import replace
 from typing import Any
 
 import epcsaft as engine
+import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from engine_inputs import direct
+from epcsaft import GAS_CONSTANT_J_PER_MOL_K, regression
 from epcsaft import equilibrium as eq
 from equilibrium_cases import Case, liquids
-from idaes.core import FlowDirection, FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis  # type: ignore[import-untyped]
+from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
+from test_mscontactor_flows import FluidStreamParameters
 
 from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
 from epcsaft_pse.examples.reactive_sx import StreamParameters
@@ -247,3 +251,165 @@ def test_electrolyte_inlet_refuses_structural_zero_ion_with_live_ion() -> None:
             dict(zip(names, names, strict=True)),
             "chloride-anion",
         )
+
+
+def _datum_shifted_liquids() -> tuple[Case, eq.EquilibriumResult]:
+    """Shift component reference enthalpies so both 298.15 K equilibrium liquid phases have h = 0 J/mol."""
+    base = liquids()
+    eq_298 = eq.solve_equilibrium(base.model, base.problem)
+    assert eq_298.success and eq_298.phase_count == 2, eq_298.message
+    x_mat = np.array([eq_298.phase_mole_fractions(0), eq_298.phase_mole_fractions(1)], dtype=float)
+    h_unshifted = np.array([direct(base.model, T_ISO, 1e5, x_mat[i]).results[0].value for i in (0, 1)], dtype=float)
+    dh = -np.linalg.solve(x_mat, h_unshifted)
+    intervals = [
+        [
+            engine.IdealInterval(
+                150.0,
+                350.0,
+                True,
+                True,
+                engine.IdealCorrelation(engine.IdealPolynomial([30.0, 0.0], 300.0, 1000.0 + float(d), 50.0), 1e5),
+            )
+        ]
+        for d in dh
+    ]
+    shifted_model = engine.Mixture(
+        base.model.parameters,
+        thermochemistry=engine.ThermochemistryRecord(1e5, intervals),
+        active_parameters=[regression.active_parameter(base.model.parameters, "k_ij", (BUTANOL, WATER))],
+    )
+    for i in (0, 1):
+        assert abs(direct(shifted_model, T_ISO, 1e5, x_mat[i]).results[0].value) <= 1e-9
+    return replace(base, model=shifted_model), eq_298
+
+
+def test_enthalpy_datum_shift_preserves_adiabatic_solution_and_locked_scales() -> None:
+    base_case, m_ref = contactor()
+    ad_ref = attach(base_case, m_ref)
+    solve(m_ref)
+    ref_balances = stage_balances(base_case, m_ref.fs.unit, ad_ref.stages)
+
+    shifted_case, eq_298 = _datum_shifted_liquids()
+
+    # 1. Three-stage 298.15/318.15 K cascade: live interstage molar enthalpies and interior stage system
+    # enthalpy start near 0 at 298.15 K; repeated calculate_scaling_factors and +2.0 K perturbation must hold.
+    _, m_3s = contactor()
+    ad_3s = attach(shifted_case, m_3s)
+    mid_inlet = ad_3s.stages[0, 1].organic_inlet_enthalpy
+    assert abs(p.value(mid_inlet.outputs["molar_enthalpy", None])) <= 1e-9
+    assert iscale.get_scaling_factor(mid_inlet.outputs["molar_enthalpy", None]) == pytest.approx(
+        1.0 / (GAS_CONSTANT_J_PER_MOL_K * T_ISO), rel=1e-12
+    )
+    st2 = ad_3s.stages[0, 2]
+    assert abs(p.value(st2.system_enthalpy)) <= 1e-9
+    n_st2 = sum(p.value(w) for w in st2.equilibrium._composition.weights.values())
+    expected_st2_scale = 1.0 / (n_st2 * GAS_CONSTANT_J_PER_MOL_K * T_ISO)
+    assert iscale.get_scaling_factor(st2.system_enthalpy) == pytest.approx(expected_st2_scale, rel=1e-12)
+    assert iscale.get_scaling_factor(st2.heat_duty) == pytest.approx(expected_st2_scale, rel=1e-12)
+
+    saved_scales: dict[int, tuple[float | None, float | None]] = {}
+    for stage in ad_3s.stages.values():
+        for blk, key in (
+            (stage.aqueous_inlet_enthalpy, ("molar_enthalpy", None)),
+            (stage.organic_inlet_enthalpy, ("molar_enthalpy", None)),
+            (stage.equilibrium, ("system_enthalpy", None)),
+        ):
+            var, row = blk.outputs[key], blk.output_constraints[key]
+            saved_scales[id(blk)] = (iscale.get_scaling_factor(var), iscale.get_scaling_factor(row))
+
+    iscale.calculate_scaling_factors(m_3s)
+    for e in m_3s.fs.unit.elements:
+        m_3s.fs.unit.aqueous[0, e].temperature.set_value(T_ISO + 2.0)
+        m_3s.fs.unit.organic[0, e].temperature.set_value(T_ISO + 2.0)
+    iscale.calculate_scaling_factors(m_3s)
+
+    for stage in ad_3s.stages.values():
+        for blk, key in (
+            (stage.aqueous_inlet_enthalpy, ("molar_enthalpy", None)),
+            (stage.organic_inlet_enthalpy, ("molar_enthalpy", None)),
+            (stage.equilibrium, ("system_enthalpy", None)),
+        ):
+            var, row = blk.outputs[key], blk.output_constraints[key]
+            assert (iscale.get_scaling_factor(var), iscale.get_scaling_factor(row)) == saved_scales[id(blk)]
+            assert iscale.get_scaling_factor(row) == 1.0
+
+    solve(m_3s)
+    shifted_balances = stage_balances(shifted_case, m_3s.fs.unit, ad_3s.stages)
+    for e, ref_b, sh_b in zip(m_3s.fs.unit.elements, ref_balances, shifted_balances, strict=True):
+        assert sh_b["T"] == pytest.approx(ref_b["T"], abs=1e-8)
+        n_stage = sum(p.value(w) for w in ad_3s.stages[0, e].equilibrium._composition.weights.values())
+        thermal = n_stage * GAS_CONSTANT_J_PER_MOL_K * sh_b["T"]
+        assert abs(sh_b["H_sys"] - sh_b["H_out"]) <= 1e-8 * max(abs(sh_b["H_out"]), thermal)
+        assert abs(sh_b["H_in"] + sh_b["Q"] - sh_b["H_out"]) <= 1e-8 * max(abs(sh_b["H_out"]), thermal)
+
+    # 2. Equilibrium 298.15 K feeds at the zero-enthalpy datum (+0.5 K start): H_in and H_sys remain near 0
+    # both at attachment and at the converged 298.15 K solution, matching the unshifted equilibrium hold.
+    solutions = []
+    for case_variant in (base_case, shifted_case):
+        _, m_eq = contactor()
+        for s, p_idx in ((ORG, 0), (AQ, 1)):
+            inlet = getattr(m_eq.fs.unit, s + "_inlet_state")[0]
+            inlet.temperature.fix(T_ISO)
+            for k, comp in enumerate((WATER, BUTANOL)):
+                n_eq = eq_298.amounts[p_idx] * eq_298.phase_mole_fractions(p_idx)[k]
+                inlet.flow[comp].fix(n_eq)
+                for st in getattr(m_eq.fs.unit, s).values():
+                    st.flow[comp].set_value(n_eq)
+        ad_eq = attach(case_variant, m_eq)
+        for e in m_eq.fs.unit.elements:
+            m_eq.fs.unit.aqueous[0, e].temperature.set_value(T_ISO + 0.5)
+            m_eq.fs.unit.organic[0, e].temperature.set_value(T_ISO + 0.5)
+        iscale.calculate_scaling_factors(m_eq)
+        iscale.calculate_scaling_factors(m_eq)
+        solve(m_eq)
+        solutions.append((ad_eq, stage_balances(case_variant, m_eq.fs.unit, ad_eq.stages)))
+
+    (_, eq_ref_b), (ad_zero, eq_zero_b) = solutions
+    for e, rb, zb in zip(range(1, STAGES + 1), eq_ref_b, eq_zero_b, strict=True):
+        assert zb["T"] == pytest.approx(T_ISO, abs=1e-8)
+        assert zb["T"] == pytest.approx(rb["T"], abs=1e-8)
+        assert abs(zb["H_sys"]) <= 1e-7
+        n_stage = sum(p.value(w) for w in ad_zero.stages[0, e].equilibrium._composition.weights.values())
+        thermal = n_stage * GAS_CONSTANT_J_PER_MOL_K * zb["T"]
+        assert abs(zb["H_in"] + zb["Q"] - zb["H_out"]) <= 1e-8 * thermal
+
+    # 3. Mass-basis stage with aqueous side feed at the zero-enthalpy datum uses actual stage mol/s (inlet + side).
+    comps = (WATER, BUTANOL)
+    mw = dict(zip(comps, shifted_case.model.parameters.molar_masses, strict=True))
+    m_mass = p.ConcreteModel()
+    m_mass.fs = FlowsheetBlock(dynamic=False)
+    m_mass.fs.ap = FluidStreamParameters(phase="Aq", flow_basis=MaterialFlowBasis.mass, components=comps)
+    m_mass.fs.op = FluidStreamParameters(phase="Org", flow_basis=MaterialFlowBasis.mass, components=comps)
+    m_mass.fs.unit = MSContactor(
+        number_of_finite_elements=1,
+        streams={
+            AQ: {"property_package": m_mass.fs.ap, "has_energy_balance": False, "has_pressure_balance": True, "side_streams": [1]},
+            ORG: {"property_package": m_mass.fs.op, "has_energy_balance": False, "has_pressure_balance": False, "flow_direction": FlowDirection.backward},
+        },
+    )
+    for st, frac, p_idx, fix_p in (
+        (m_mass.fs.unit.aqueous_inlet_state[0], 0.75, 1, True),
+        (m_mass.fs.unit.aqueous_side_stream_state[0, 1], 0.25, 1, False),
+        (m_mass.fs.unit.organic_inlet_state[0], 1.0, 0, True),
+    ):
+        st.temperature.fix(T_ISO)
+        if fix_p:
+            st.pressure.fix(1e5)
+        for k, comp in enumerate(comps):
+            st.flow[comp].fix(frac * eq_298.amounts[p_idx] * eq_298.phase_mole_fractions(p_idx)[k] * mw[comp])
+    for s, p_idx in ((ORG, 0), (AQ, 1)):
+        for k, comp in enumerate(comps):
+            getattr(m_mass.fs.unit, s)[0, 1].flow[comp].set_value(
+                eq_298.amounts[p_idx] * eq_298.phase_mole_fractions(p_idx)[k] * mw[comp]
+            )
+    ad_mass = attach(shifted_case, m_mass)
+    assert degrees_of_freedom(m_mass) == 0
+    expected_n_mol = sum(eq_298.amounts)
+    assert iscale.get_scaling_factor(ad_mass.stages[0, 1].system_enthalpy) == pytest.approx(
+        1.0 / (expected_n_mol * GAS_CONSTANT_J_PER_MOL_K * T_ISO), rel=1e-12
+    )
+    m_mass.fs.unit.aqueous[0, 1].temperature.set_value(T_ISO + 0.5)
+    m_mass.fs.unit.organic[0, 1].temperature.set_value(T_ISO + 0.5)
+    iscale.calculate_scaling_factors(m_mass)
+    solve(m_mass)
+    assert float(p.value(m_mass.fs.unit.aqueous[0, 1].temperature)) == pytest.approx(T_ISO, abs=1e-8)

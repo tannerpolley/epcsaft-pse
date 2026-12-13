@@ -20,14 +20,13 @@ MOLAR_MASS = u.kg / u.mol
 
 def admit_flow_basis(unit: Any, *, energy: bool = False) -> Any:
     """Validate steady-state molar or mass material flows on ``unit``."""
+    _ = energy
     if unit.config.dynamic or unit.flow_basis not in (MaterialFlowBasis.molar, MaterialFlowBasis.mass):
         raise ValueError("Stage equilibrium requires a steady-state molar- or mass-flow MSContactor")
     for s in unit.streams:
         sample = next(iter(getattr(unit, s).values()))
         if sample.get_material_flow_basis() != unit.flow_basis:
             raise ValueError(f"Stream {s} material flow basis does not match unit flow basis {unit.flow_basis}")
-    if energy and unit.flow_basis != MaterialFlowBasis.molar:
-        raise ValueError("energy=True currently supports molar stream flows only")
     return unit.flow_basis
 
 

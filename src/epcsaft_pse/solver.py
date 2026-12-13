@@ -36,6 +36,7 @@ from pyomo.opt import SolverResults, TerminationCondition  # type: ignore[import
 from pyomo.opt.results.solution import Solution  # type: ignore[import-untyped]
 from pyomo.solvers.amplfunc_merge import amplfunc_merge  # type: ignore[import-untyped]
 
+from ._contactor.energy import check_reactive_inlets
 from .block import EpcsaftBlockData, check_activity_reference
 from .properties import check_enthalpy_consumers, check_saturation_branch
 from .watertap import _require
@@ -318,6 +319,7 @@ def get_coupled_cyipopt_solver(
     def checked_solve(blk: Any, *args: Any, **kwargs: Any) -> Any:
         check_activity_reference(blk)
         check_enthalpy_consumers(blk)
+        check_reactive_inlets(blk)
         result = solve(blk, *args, **kwargs)
         # Read-only: a saturation branch chosen at initialize() must still hold at the solution.
         check_saturation_branch(blk)
