@@ -1,0 +1,15 @@
+epcsaft-pse third-party notices and data terms
+
+The BSD 3-Clause License in LICENSE covers the project's own code and
+documentation. It does not relicense third-party material, data or
+dependencies, which keep their own terms. The ePC-SAFT Engine, IDAES, Pyomo,
+WaterTAP, PrOMMiS, Reaktoro and other dependencies are installed separately
+and are not part of the sdist or wheel.
+
+Literature constants quoted in the example modules under
+src/epcsaft_pse/examples keep the terms of their sources.
+
+The top-level tests directory is kept in the source repository
+(https://github.com/tannerpolley/epcsaft-pse) and is not part of the sdist or
+wheel. It contains copied and adapted material from PrOMMiS, IDAES and the
+ePC-SAFT Engine; tests/NOTICE in the repository gives its attribution and terms.
