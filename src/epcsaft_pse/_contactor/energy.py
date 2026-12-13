@@ -269,7 +269,16 @@ def _inlet_enthalpy(
     )
     stage.add_component(name, block)
     block.initialize()
-    return sum(flows.values()) * block.outputs["molar_enthalpy", None]
+    mol_key = ("molar_enthalpy", None)
+    h_mol = abs(float(value(block.outputs[mol_key])))
+    _transform_enthalpy_row(block, mol_key, block.output_constraints[mol_key], 1.0 / h_mol if h_mol else 1.0)
+    return sum(flows.values()) * block.outputs[mol_key]
+
+
+def _transform_enthalpy_row(block: Any, key: Any, row: Any, scale: float) -> None:
+    iscale.constraint_scaling_transform(row, scale)
+    iscale.set_scaling_factor(row, 1.0)
+    block._auto_row_scaling.pop(key, None)
 
 
 def _status_snake(status: Any) -> str:
@@ -585,5 +594,12 @@ def close_stage_energy_balances(
         stage.heat_duty = Var(units=u.W, initialize=0.0, doc="Heat added to the stage")
         stage.heat_duty.fix(0.0)
         stage.energy_balance = Constraint(expr=sum(inflow) + stage.heat_duty == stage.system_enthalpy)
-        enthalpy = abs(value(stage.system_enthalpy))
-        iscale.set_scaling_factor(stage.energy_balance, 1 / enthalpy if enthalpy else 1.0)
+        enthalpy = max((abs(float(value(term))) for term in (*inflow, stage.system_enthalpy)), default=0.0)
+        scale = 1.0 / enthalpy if enthalpy > 0.0 else 1.0
+        iscale.set_scaling_factor(stage.system_enthalpy, scale)
+        iscale.set_scaling_factor(stage.heat_duty, scale)
+        iscale.constraint_scaling_transform(stage.energy_balance, scale)
+        iscale.set_scaling_factor(stage.energy_balance, 1.0)
+        sys_key = ("system_enthalpy", None)
+        _transform_enthalpy_row(stage.equilibrium, sys_key, stage.equilibrium.output_constraints[sys_key], scale)
+        stage.equilibrium._auto_scaling.pop(sys_key, None)

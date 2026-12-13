@@ -300,6 +300,25 @@ def test_mea_anchor_and_declared_topology_stability_limit() -> None:
     assert audit["stability"]["status"] == "witness found"
     assert "descending split" in audit["stability"]["message"]
 
+    # Extensive 10x anchor scale (|H_sys| ~ 2.43e7 W, raw sub-ppm enthalpy roundoff > 1e-8 W on all BLAS stacks)
+    # and an off-anchor temperature start both converge optimal without relaxing tol=1e-12 or constr_viol_tol=1e-8.
+    _, _, m_10x, ad_10x, _, _, _, hl_10x, hv_10x = _build_single_stage_mea(
+        liquid_inlet_T=R_Q0[0],
+        vapor_inlet_T=R_Q0[0],
+        liquid_controls=(10.0 * u_l_eq[0], 10.0 * u_l_eq[1], 10.0 * u_l_eq[2]),
+        vapor_controls=(10.0 * n_v_eq[0], 10.0 * n_v_eq[1], 10.0 * n_v_eq[2]),
+    )
+    _solve_energy(m_10x)
+    assert float(p.value(m_10x.fs.unit.liquid[0, 1].temperature)) == pytest.approx(R_Q0[0], abs=1e-8)
+    assert float(p.value(ad_10x.stages[0, 1].system_enthalpy)) == pytest.approx(
+        math.fsum([hl_10x, hv_10x]), rel=1e-10, abs=0.0
+    )
+    m_10x.fs.unit.liquid[0, 1].temperature.set_value(R_Q0[0] + 0.5)
+    m_10x.fs.unit.vapor[0, 1].temperature.set_value(R_Q0[0] + 0.5)
+    _solve_energy(m_10x)
+    assert float(p.value(m_10x.fs.unit.liquid[0, 1].temperature)) == pytest.approx(R_Q0[0], abs=1e-8)
+    _assert_square_full_rank(m_10x)
+
 
 @pytest.mark.parametrize(
     ("flow_basis", "speciated_inlet", "water_mw"),
