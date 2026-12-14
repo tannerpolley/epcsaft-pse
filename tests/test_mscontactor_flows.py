@@ -32,6 +32,7 @@ from pyomo.util.check_units import assert_units_consistent, check_units_equivale
 from test_conserved_energy import AMINE, MEA, OH, R_Q0, mea_reference
 from test_conserved_energy import INVENTORIES as MEA_INVENTORIES
 
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse import (
     adapt_mscontactor,
     get_coupled_cyipopt_solver,
@@ -931,7 +932,7 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
             identity_component=D1[0],
         )
 
-    # 8. P8 energy boundary: deferred S4c-2 reactive LL, missing mass-basis species mass, and missing VL thermochemistry.
+    # 8. P8 energy boundary: incompatible reactive LL package, missing mass-basis species mass, and missing VL thermochemistry.
     seeded_nacl = make_nacl_unit(flow_basis=MaterialFlowBasis.molar)
     for s, comp_flows in (("liquid", {"water": 8.0, "sodium-cation": 0.3, "chloride-anion": 0.3}), ("vapor", {"water": 2.0})):
         st_in = getattr(seeded_nacl, s + "_inlet_state")[0]
@@ -959,7 +960,8 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
             counter_ion="chloride-anion",
             energy=True,
         )
-    with pytest.raises(ValueError, match=r"nonreactive stages only.*S4c-2"):
+    reason = "heterogeneous reaction package" if caps.supports_phase_enthalpy() else r"nonreactive stages only.*S4c-2"
+    with pytest.raises(ValueError, match=reason):
         adapt_mscontactor(
             m_mismatch.fs.unit,
             model=rxn_case.model,

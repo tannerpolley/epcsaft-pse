@@ -1,0 +1,64 @@
+{
+  "schema": "nasa-glenn-nasa9-records",
+  "schema_version": 1,
+  "source_id": "mcbride-zehe-gordon-2002",
+  "gas_constant_J_per_mol_K": 8.31451,
+  "standard_pressure_Pa": 100000.0,
+  "coefficient_order": [
+    "a1",
+    "a2",
+    "a3",
+    "a4",
+    "a5",
+    "a6",
+    "a7",
+    "b1",
+    "b2"
+  ],
+  "interval_note": "Bounds follow NASA/TP-2002-211556 Appendix D. The higher first-interval lower bound in CEA 2021 is retained as cea_2021_distribution_lower_K where it differs.",
+  "species": [
+    {
+      "species_id": "water",
+      "nasa_name": "H2O",
+      "phase": "gas",
+      "reference_date_code": "g 8/89",
+      "source_comment": "Hf:Cox,1989. Woolley,1987. TRC(10/88) tuv25.",
+      "locator": "NASA/TP-2002-211556 Appendix D, H2O gas record",
+      "molar_mass_g_per_mol": 18.01528,
+      "formation_enthalpy_298_15_J_per_mol": -241826.0,
+      "h298_15_minus_h0_J_per_mol": 9904.092,
+      "intervals": [
+        {
+          "lower_K": 200.0,
+          "upper_K": 1000.0,
+          "coefficients": [
+            -39479.6083,
+            575.573102,
+            0.931782653,
+            0.00722271286,
+            -0.00000734255737,
+            4.95504349E-9,
+            -1.336933246E-12,
+            -33039.7431,
+            17.24205775
+          ]
+        },
+        {
+          "lower_K": 1000.0,
+          "upper_K": 6000.0,
+          "coefficients": [
+            1034972.096,
+            -2412.698562,
+            4.64611078,
+            0.002291998307,
+            -6.83683048E-7,
+            9.42646893E-11,
+            -4.82238053E-15,
+            -13842.86509,
+            -7.97814851
+          ]
+        }
+      ]
+    }
+  ]
+}

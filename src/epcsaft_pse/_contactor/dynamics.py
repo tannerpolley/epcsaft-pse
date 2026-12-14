@@ -17,6 +17,7 @@ from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-un
 from pyomo.dae import ContinuousSet, DerivativeVar  # type: ignore[import-untyped]
 from pyomo.util.subsystems import create_subsystem_block  # type: ignore[import-untyped]
 
+from .._capabilities import supports_zero_weight_properties
 from ..block import EpcsaftBlock, EpcsaftBlockData, _stoichiometry
 from ..composition import magnitude
 from .energy import (
@@ -386,7 +387,7 @@ def attach_dynamics(
         for st, j, term in feeds:
             flow = p.value(term)
             throughput += flow
-            if flow == 0:
+            if flow == 0 and not supports_zero_weight_properties():
                 # The inlet enthalpy record omits fixed zero species.
                 b._zero_inlets.append((f"{st.name} {j}", term))
         for e in elements:

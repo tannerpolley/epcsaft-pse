@@ -1,6 +1,6 @@
-"""One isothermal vapor–liquid stage with a free pure solid removed at the liquid port."""
+"""Isothermal vapor–liquid stages with free pure solids removed at the liquid port."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from math import fsum, inf, isfinite
@@ -14,42 +14,46 @@ from pyomo.environ import Block, Var, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 
 from ..block import EpcsaftBlock, EpcsaftBlockData
-from ..equilibrium import AMOUNT_RTOL
+from ..equilibrium import AMOUNT_RTOL, admits_trace, candidate_audit, require_candidates
 from ..properties import SATURATION_THRESHOLD, SaturationBranchError
 from .energy import _G1
 from .flows import MOLAR_FLOW, MOLAR_MASS, to_molar_flow
 from .streams import fluid_phases
 
 
-def admit_solid(problem: eq.Problem, *, model: Mixture | None, energy: bool = False) -> eq.Problem:
+def admit_solid(
+    problem: eq.Problem, *, model: Mixture | None, energy: bool = False, candidate_solids: bool = False
+) -> eq.Problem:
     """Keep the solid out of fluid admission, reactions and transfer row selection."""
+    if candidate_solids:
+        require_candidates(problem)
     if not problem.solids:
         return problem
     if energy:
         raise ValueError("Solid removal with energy=True needs qualified solid calorics")
-    if len(problem.solids) != 1:
+    if not candidate_solids and len(problem.solids) != 1:
         raise ValueError("Solid removal requires exactly one solid")
-    solid = problem.solids[0]
-    if not isinstance(solid.amount, eq.Free):
-        raise ValueError("Solid removal requires a Free solid, not a Pinned amount")  # noqa: TRY004 - valid Engine specification
-    if solid.correlation is None or solid.equilibrium_constant is not None or problem.neutral_reference is None:
-        raise ValueError("Solid removal requires a ln K(T) law and neutral_reference")
     fluid = replace(problem, solids=[])
     phases = fluid_phases(fluid)
     if {p.kind for p in phases} != {"liquid", "vapor"}:
         raise ValueError("Solid removal requires one liquid and one vapor; two liquids are not qualified")
     liquid = next(p for p in phases if p.kind == "liquid")
-    for j, nu in solid.formula.items():
-        if not isfinite(nu) or nu < 0:
-            raise ValueError(f"Solid formula coefficient for {j} must be finite and nonnegative")
-        if nu and j not in (liquid.support or ()):
-            raise ValueError(f"Solid formula species {j} is outside the liquid support")
-    if not any(solid.formula.values()):
-        raise ValueError("Solid formula requires at least one positive coefficient")
-    if model is not None:
-        charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
-        if fsum(nu * charges[j] for j, nu in solid.formula.items() if nu) != 0:
-            raise ValueError("Solid formula must be charge neutral")
+    for solid in problem.solids:
+        if not isinstance(solid.amount, eq.Free):
+            raise ValueError("Solid removal requires a Free solid, not a Pinned amount")  # noqa: TRY004 - valid Engine specification
+        if solid.correlation is None or solid.equilibrium_constant is not None or problem.neutral_reference is None:
+            raise ValueError("Solid removal requires a ln K(T) law and neutral_reference")
+        for j, nu in solid.formula.items():
+            if not isfinite(nu) or nu < 0:
+                raise ValueError(f"Solid formula coefficient for {j} must be finite and nonnegative")
+            if nu and j not in (liquid.support or ()):
+                raise ValueError(f"Solid formula species {j} is outside the liquid support")
+        if not any(solid.formula.values()):
+            raise ValueError("Solid formula requires at least one positive coefficient")
+        if model is not None:
+            charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
+            if fsum(nu * charges[j] for j, nu in solid.formula.items() if nu) != 0:
+                raise ValueError("Solid formula must be charge neutral")
     return fluid
 
 
@@ -133,18 +137,32 @@ def _occupied_index(block: Any, result: eq.EquilibriumResult) -> float:
 def select_solid(block: Any) -> None:
     """Select the fixed branch before compiling the stage ASL record."""
     cfg, comp = block.config, block._composition
+    complete = replace(cfg.problem, solids=cfg.solids)
     amounts = {}
     for j in comp.keys:
         weight = comp.weights[j]
         n = value(weight)
         if not isfinite(n) or n < 0:
             raise ValueError(f"Invalid stage feed for {j}: {n:g} mol/s")
-        if n == 0 and j != comp.counter_ion and any(True for _ in identify_variables(weight, include_fixed=False)):
+        if (n == 0 and j != comp.counter_ion and any(True for _ in identify_variables(weight, include_fixed=False))
+                and not admits_trace(complete, cfg.species[j])):
             raise ValueError(f"{j} is initialized at 0; {_G1}")
         amounts[cfg.species[j]] = n
     fluid = replace(cfg.problem, feed=eq.Amounts(amounts), T=value(block._state[0]), P=value(block._state[1]))
-    trial = eq.solve_equilibrium(cfg.model, fluid)
+    if not sum(amounts.values()) > 0:
+        raise ValueError("Solid removal requires positive total feed")
     stage = block.parent_block()
+    if cfg.candidate_solids:
+        cfg.problem = replace(fluid, solids=cfg.solids)
+        stage._solid_anchor = eq.solve_equilibrium(cfg.model, cfg.problem)
+        stage._solid_messages = stage._solid_anchor.message
+        if not stage._solid_anchor.success:
+            raise ValueError(stage._solid_messages)
+        stage.solid_removal = Var([s.name for s in cfg.solids], units=MOLAR_FLOW, bounds=(0, None))
+        for solid in cfg.solids:
+            cfg.outputs["solid_amount", solid.name] = stage.solid_removal[solid.name]
+        return
+    trial = eq.solve_equilibrium(cfg.model, fluid)
     stage.solid_removal = Var(units=MOLAR_FLOW, bounds=(0, None))
     if trial.success:
         if _native_index(block, trial) <= SATURATION_THRESHOLD:
@@ -180,7 +198,7 @@ def _compare(block: Any, result: eq.EquilibriumResult, *, anchor: bool) -> None:
         if anchor:
             actual = value(rows.row(key))
         elif name == "solid_amount":
-            actual = value(block.parent_block().solid_removal)
+            actual = value(block.outputs[key])
         else:
             actual = value(to_molar_flow(outlets[pair], pair[1], block.config.outlet_molar_masses))
         if not abs(actual - expected) <= rtol * abs(expected) + 1e-10 * total:
@@ -201,17 +219,22 @@ def verify_anchor(stage: Any) -> Iterator[None]:
 
 
 def install_sinks(
-    unit: Any, liquid: str, solid: eq.Solid, names: Mapping[str, str], masses: Mapping[str, float] | None
+    unit: Any, liquid: str, solids: Sequence[eq.Solid], names: Mapping[str, str], masses: Mapping[str, float] | None
 ) -> None:
     """Subtract each formula species exactly once, in the transformed liquid balance."""
     balances = getattr(unit, liquid + "_material_balance")
     for (t, e), stage in unit.equilibrium_stages.items():
         for j, native in names.items():
-            if nu := solid.formula.get(native):
+            removal = stage.solid_removal
+            terms = [
+                nu * (removal[solid.name] if removal.is_indexed() else removal)
+                for solid in solids if (nu := solid.formula.get(native))
+            ]
+            if terms:
                 row = balances[t, e, j]
                 lhs, rhs = row.expr.args
                 scale = iscale.get_constraint_transform_applied_scaling_factor(row, default=1)
-                sink = nu * stage.solid_removal
+                sink = sum(terms)
                 if masses is not None:
                     sink *= masses[j] * MOLAR_MASS
                 row.set_value(lhs == rhs - scale * u.convert(sink, u.get_units(rhs)))
@@ -220,6 +243,23 @@ def install_sinks(
 def audit_solid(block: Any) -> dict[str, Any]:
     """Check the attached branch at the solution, without solving a suppressed split."""
     rows, cfg = block._equilibrium, block.config
+    if cfg.candidate_solids:
+        replay: dict[str, Any] = {"status": "failed"}
+        try:
+            block._check_charge()
+            result = eq.solve_equilibrium(cfg.model, rows.problem_at_inputs(rows.problem))
+            if not result.success:
+                raise ValueError(result.message)
+            actual = {s: value(block.outputs["solid_amount", s]) for s in rows.solids}
+            entries = candidate_audit(result, actual, sum(value(n) for n in block._composition.weights.values()))
+            replay["candidates"] = entries
+            if any(entry["status"] != "passed" for entry in entries.values()):
+                raise ValueError(f"Candidate solid complementarity failed: {entries}")
+            _compare(block, result, anchor=False)
+            replay.update(status="passed", replay="same")
+        except (ValueError, RuntimeError) as error:
+            replay["message"] = str(error)
+        return replay
     present = bool(rows.solids)
     removal = value(block.parent_block().solid_removal)
     report: dict[str, Any] = {
@@ -252,7 +292,7 @@ def audit_solid(block: Any) -> dict[str, Any]:
 
 
 def check_solid_branches(blk: Any) -> None:
-    """Reject a moved feed that contradicts the fixed solid branch. Read-only."""
+    """Replay candidate complementarity or verify the fixed legacy branch. Read-only."""
     for block in blk.block_data_objects(active=True, descend_into=True):
         if isinstance(block, EpcsaftBlockData) and block._stage_flows and block.config.solids:
             report = audit_solid(block)

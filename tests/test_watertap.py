@@ -1,12 +1,15 @@
 """Design v3 S4a: Engine activities on a WaterTAP 1.8.0 DSPM-DE nanofiltration unit."""
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import epcsaft as engine
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from engine_inputs import packet_root, raw_ln_activity
+from epcsaft.parameters import parameter_document
 
 pytest.importorskip("watertap")
 from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
@@ -22,7 +25,12 @@ from watertap.unit_models.nanofiltration_DSPMDE_0D import (  # type: ignore[impo
     NanofiltrationDSPMDE0D,
 )
 
-from epcsaft_pse import ActivityReferenceError, refresh_activity_references
+from epcsaft_pse import (
+    ActivityReferenceError,
+    check_activity_reference,
+    refresh_activity_references,
+)
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse.watertap import adapt_nanofiltration_dspmde
 
 W, LI, NA, CL = "water", "lithium-cation", "sodium-cation", "chloride-anion"
@@ -174,9 +182,15 @@ def test_pore_locations_refused(location: str) -> None:
         adapt(m, locations=("interface", location))
 
 
-def test_unfixed_inlet_temperature_refused_without_changes() -> None:
+def test_unfixed_inlet_temperature_requires_live_reference() -> None:
     m = build_nf()
     m.fs.unit.inlet.temperature[0].unfix()
+    if caps.ionic_reference_serializer() is not None:
+        adapt(m)
+        m.fs.unit.inlet.temperature[0].set_value(307.15)
+        check_activity_reference(m)
+        assert p.value(m.fs.unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 307.15
+        return
     original = structure(m)
     with pytest.raises(ActivityReferenceError, match="fixed temperature"):
         adapt(m)
@@ -184,20 +198,94 @@ def test_unfixed_inlet_temperature_refused_without_changes() -> None:
     assert "initialize" not in m.fs.unit.__dict__
 
 
-def test_changed_temperature_needs_explicit_refresh() -> None:
+def test_changed_temperature_refreshes_only_frozen_reference() -> None:
     m = build_nf()
     unit = m.fs.unit
     adapt(m)
     solve(m)
     unit.inlet.temperature[0].fix(308.15)
-    values = snapshot(m)
-    with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
-        unit.initialize()
-    assert snapshot(m) == values  # refused before any WaterTAP work
-    refresh_activity_references(unit)
+    if caps.ionic_reference_serializer() is None:
+        values = snapshot(m)
+        with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+            unit.initialize()
+        assert snapshot(m) == values  # refused before any WaterTAP work
+        refresh_activity_references(unit)
     assert p.value(unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 308.15
     solve(m)
     assert_engine_activity(unit)
+
+
+def test_value_only_permittivity_guards_inlet_temperature() -> None:
+    # Exercise the Archer-Wang water law on the same four-species adapter fixture.
+    doc: Any = parameter_document(packet_root(), [("held-2014-strategy2/1", tuple(SPECIES.values()))])
+    mea = json.loads((Path(__file__).parent / "data/mea/parameters.json").read_text())
+
+    def water_law(data: Any) -> Any:
+        return next(c for c in data["correlations"] if c["component_id"] == W and c["family"] == "relative_permittivity")
+
+    law = water_law(mea)
+    fields = ("form", "independent_variables", "constant", "reference_temperature", "terms", "correlation_id")
+    water_law(doc).update({k: law[k] for k in fields})
+    model = engine.Mixture(engine.Parameters.from_mapping(doc))
+    m = build_nf()
+    unit = m.fs.unit
+    adapter = adapt_nanofiltration_dspmde(unit, model=model, species=SPECIES, counter_ion="Cl_-", permittivity=True)
+    dielectric = m.fs.properties.dielectric_constant
+    assert p.value(dielectric) == pytest.approx(78.4104, abs=5e-5)
+    unit.inlet.temperature[0].fix(308.15)
+    with pytest.raises(ActivityReferenceError, match="permittivity"):
+        unit.initialize()
+    assert p.value(dielectric) == pytest.approx(78.4104, abs=5e-5)
+    refresh_activity_references(m)
+    check_activity_reference(m)
+    assert adapter.permittivity is not None and adapter.permittivity["temperature"] == 308.15
+    assert p.value(dielectric) == pytest.approx(74.8736, abs=5e-5)
+    unit.inlet.temperature[0].unfix()
+    with pytest.raises(ActivityReferenceError, match="fixed inlet temperature"):
+        check_activity_reference(m)
+    adapter.detach()
+    check_activity_reference(m)
+
+    # Two-point flowsheet: every time point's inlet temperature must be fixed and consistent.
+    m2 = p.ConcreteModel()
+    m2.fs = FlowsheetBlock(dynamic=False, time_set=[0, 1])
+    m2.fs.properties = MCASParameterBlock(
+        solute_list=list(IONS),
+        diffusivity_data={("Liq", "Li_+"): 1.03e-9, ("Liq", "Na_+"): 1.33e-9, ("Liq", "Cl_-"): 2.03e-9},
+        mw_data=MW,
+        stokes_radius_data={"Li_+": 2.38e-10, "Na_+": 1.84e-10, "Cl_-": 1.21e-10},
+        charge={"Li_+": 1, "Na_+": 1, "Cl_-": -1},
+        activity_coefficient_model=ActivityCoefficientModel.davies,
+        density_calculation=DensityCalculation.constant,
+    )
+    m2.fs.unit = u2 = NanofiltrationDSPMDE0D(property_package=m2.fs.properties)
+    for t in (0, 1):
+        for ion, flow in {"Li_+": 0.05, "Na_+": 0.3, "Cl_-": 0.35, "H2O": 1 / MW["H2O"]}.items():
+            u2.inlet.flow_mol_phase_comp[t, "Liq", ion].fix(flow)
+        u2.inlet.temperature[t].fix(298.15)
+        u2.inlet.pressure[t].fix(4e5)
+    u2.radius_pore.fix(0.5e-9)
+    u2.membrane_thickness_effective.fix(1.33e-6)
+    u2.membrane_charge_density.fix(-27)
+    u2.dielectric_constant_pore.fix(41.3)
+    adapter2 = adapt_nanofiltration_dspmde(u2, model=model, species=SPECIES, counter_ion="Cl_-", permittivity=True)
+    d2 = m2.fs.properties.dielectric_constant
+    assert p.value(d2) == pytest.approx(78.4104, abs=5e-5)
+    u2.inlet.temperature[1].fix(308.15)
+    with pytest.raises(ActivityReferenceError, match="differ across time points"):
+        check_activity_reference(m2)
+    with pytest.raises(ActivityReferenceError, match="differ across time points"):
+        refresh_activity_references(m2)
+    assert p.value(d2) == pytest.approx(78.4104, abs=5e-5)
+    u2.inlet.temperature[1].unfix()
+    with pytest.raises(ActivityReferenceError, match="fixed inlet temperature"):
+        check_activity_reference(m2)
+    u2.inlet.temperature[0].fix(308.15)
+    u2.inlet.temperature[1].fix(308.15)
+    refresh_activity_references(m2)
+    check_activity_reference(m2)
+    assert p.value(d2) == pytest.approx(74.8736, abs=5e-5)
+    adapter2.detach()
 
 
 def test_permittivity_and_detach_restore_davies() -> None:

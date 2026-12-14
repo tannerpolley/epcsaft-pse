@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import subprocess
 import sys
+from importlib.metadata import distribution
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,15 @@ def test_engine_provenance() -> None:
     assert engine_pin.engine_version_compatible(epcsaft.__version__, ROOT / "pyproject.toml")
     manifest = _active_manifest()
     origin, sha256 = epcsaft.provenance()
+    direct = json.loads(distribution("epcsaft").read_text("direct_url.json") or "{}")
+    if direct.get("dir_info", {}).get("editable"):
+        # The development Engine reports (commit, clean) instead of a wheel digest.
+        source = Path(epcsaft.__file__).resolve().parents[2]
+        assert direct["url"] == source.as_uri()
+        assert sha256 is True
+        assert origin == subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+        assert asl_library().resolve().is_relative_to(source.parent)
+        return
     assert isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256)
     if isinstance(origin, Path):
         identity = engine_pin.wheel_identity(origin)

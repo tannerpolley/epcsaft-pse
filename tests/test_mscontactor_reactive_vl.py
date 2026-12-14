@@ -5,7 +5,7 @@ declared-topology native fixed-TP and fixed-PH reference (tannerpolley/epcsaft#4
 7668284064). This tests the declared L+V adapter topology only: unrestricted stability finds a
 descending second-liquid trial at ~98.9 wt% unloaded-basis MEA outside the 30 wt% qualification,
 and provider-source DomainWarnings are preserved. It does not claim unrestricted stability or
-qualify deferred S4c-2 reactive two-liquid energy (epcsaft-pse#5).
+qualify the reactive two-liquid fixture in test_mscontactor_reactive_ll.
 """
 
 import json
@@ -58,6 +58,7 @@ from test_mscontactor_flows import (
     consistent_mea_masses,
 )
 
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse import (
     adapt_mscontactor,
     check_reactive_inlets,
@@ -852,7 +853,7 @@ def test_lean_unloaded_liquid_and_spectator_ion_reactive_vl_stages_match_direct_
 
 
 def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> None:
-    """Verify missing-caloric, charge, G1, fixed-inlet, post-attach drift, mass, and deferred S4c-2 LL guards."""
+    """Verify missing-caloric, charge, G1, fixed-inlet, post-attach drift, mass, and reactive LL guards."""
     model, target = mea_reference()
     stage_prob = target(R_Q0)
     mw = dict(zip(MEA, model.parameters.molar_masses, strict=True))
@@ -962,8 +963,7 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match=r"liquid_inlet_state.*Charge imbalance"):
         adapt_mscontactor(u_cancel, model=model, **base_kwargs)
 
-    # 4. Zero-total reactive liquid inlet is refused, and real G1 live-zero coordinates are refused on liquid, vapor,
-    # and interstage streams.
+    # 4. Zero-total reactive liquid inlet is refused, and the live-zero guards follow the inlet and interstage records.
     _, unit_zero_tot = fresh_unit()
     for j in MEA:
         unit_zero_tot.liquid_inlet_state[0].flow[j].fix(0.0)
@@ -973,14 +973,19 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     _, unit_zero_free_liq = fresh_unit()
     unit_zero_free_liq.liquid_inlet_state[0].flow[CO2].unfix()
     unit_zero_free_liq.liquid_inlet_state[0].flow[CO2].set_value(0.0)
-    with pytest.raises(ValueError, match=r"carbon-dioxide is initialized at 0.*G1"):
+    reason = "inlet flow must be fixed" if caps.supports_zero_weight_properties() else r"carbon-dioxide is initialized at 0.*G1"
+    with pytest.raises(ValueError, match=reason):
         adapt_mscontactor(unit_zero_free_liq, model=model, **base_kwargs)
 
     _, unit_zero_vap = fresh_unit()
     unit_zero_vap.vapor_inlet_state[0].flow[AMINE].unfix()
     unit_zero_vap.vapor_inlet_state[0].flow[AMINE].set_value(0.0)
-    with pytest.raises(ValueError, match=r"monoethanolamine is initialized at 0.*G1"):
+    if caps.supports_zero_weight_properties():
         adapt_mscontactor(unit_zero_vap, model=model, **base_kwargs)
+        assert not unit_zero_vap.vapor_inlet_state[0].flow[AMINE].fixed
+    else:
+        with pytest.raises(ValueError, match=r"monoethanolamine is initialized at 0.*G1"):
+            adapt_mscontactor(unit_zero_vap, model=model, **base_kwargs)
 
     rxns_no_r4 = [rx for idx, rx in enumerate(stage_prob.reactions) if idx != 3]
     tc_base = _subset_thermochemistry(property_asl_record(model), MEA, MEA)
@@ -1021,8 +1026,12 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
             x_a = anc.phase_mole_fractions(p_idx)
             for j in getattr(u_2s, s).component_list:
                 getattr(u_2s, s)[0, e_idx].flow[j].set_value(anc.amounts[p_idx] * x_a[MEA.index(j)])
-    with pytest.raises(ValueError, match=r"carbamate-anion is initialized at 0.*G1"):
+    if caps.supports_zero_weight_properties():
         adapt_mscontactor(u_2s, model=model_4, **(base_kwargs | {"problem": prob_4_zero}))
+        assert p.value(u_2s.liquid[0, 1].flow[CARBAMATE]) == 0
+    else:
+        with pytest.raises(ValueError, match=r"carbamate-anion is initialized at 0.*G1"):
+            adapt_mscontactor(u_2s, model=model_4, **(base_kwargs | {"problem": prob_4_zero}))
 
     # 5. Pre-fixed stage outlet temperature and unfixed reactive liquid inlet temperature or flow are refused.
     _, unit_fixed_out = fresh_unit()
@@ -1103,7 +1112,7 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
     with pytest.raises(ValueError, match="must belong to declared liquid support"):
         adapt_mscontactor(unit_bad_sup, model=model, **(base_kwargs | {"problem": bad_rxn_prob}))
 
-    # 8. Deferred S4c-2 reactive LL remains refused, while existing nonreactive LL energy works in mass basis too.
+    # 8. An unconfigured reactive LL feed is refused. Nonreactive LL energy works in mass basis.
     rxn_ll = reacting()
     m_rll = p.ConcreteModel()
     m_rll.fs = FlowsheetBlock(dynamic=False)
@@ -1121,7 +1130,8 @@ def test_reactive_vl_energy_refusals_and_nonreactive_ll_mass_preservation() -> N
             },
         },
     )
-    with pytest.raises(ValueError, match=r"nonreactive stages only.*S4c-2"):
+    reason = "inlet flow must be fixed" if caps.supports_phase_enthalpy() else r"nonreactive stages only.*S4c-2"
+    with pytest.raises(ValueError, match=reason):
         adapt_mscontactor(
             m_rll.fs.unit,
             model=rxn_ll.model,

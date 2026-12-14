@@ -24,6 +24,7 @@ from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 from test_mscontactor_flows import FluidStreamParameters
 
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse import adapt_mscontactor, get_coupled_cyipopt_solver
 from epcsaft_pse.examples.reactive_sx import StreamParameters
 
@@ -170,7 +171,8 @@ def test_structural_zero_feed_solves_with_live_inlet_temperature_and_pressure() 
     adapter = attach(case, m)
     entry = adapter.stages[0, unit.elements.last()]
     water = entry.organic_inlet_enthalpy._composition.weights[WATER]
-    assert p.value(water) == 0 and not list(p.expr.identify_variables(water))  # a constant, not a coordinate
+    assert p.value(water) == 0
+    assert bool(list(p.expr.identify_variables(water))) == caps.supports_zero_weight_properties()
     # Swap the fresh organic T and P for a stage temperature and a pressure equality, so both stay live.
     feed.temperature.unfix()
     feed.pressure.unfix()
@@ -184,18 +186,27 @@ def test_structural_zero_feed_solves_with_live_inlet_temperature_and_pressure() 
     print("S4c-1 structural-zero organic feed T", p.value(feed.temperature))
 
 
-def test_a_present_free_species_at_zero_is_refused() -> None:
+def test_interstage_live_zero_follows_engine_support() -> None:
     case, m = contactor()
     m.fs.unit.organic[0, 2].flow[WATER].set_value(0.0)  # the organic inlet of stage 1
+    if caps.supports_zero_weight_properties():
+        attach(case, m)
+        solve(m)
+        assert m.fs.unit.organic[0, 2].flow[WATER].value > 0
+        return
     with pytest.raises(ValueError, match=r"water is initialized at 0.*G1, tannerpolley/epcsaft#516"):
         attach(case, m)
 
 
-def test_reactive_stages_are_refused() -> None:
+def test_reactive_stages_require_phase_enthalpy_and_calorics() -> None:
     from test_mscontactor import attach as attach_reactive
     from test_mscontactor import contactor as reactive_contactor
 
     case, m = reactive_contactor(1)
+    if caps.supports_phase_enthalpy():
+        with pytest.raises(RuntimeError, match="missing_thermochemistry"):
+            attach_reactive(case, m, energy=True)
+        return
     with pytest.raises(ValueError, match="nonreactive stages only"):
         attach_reactive(case, m, energy=True)
 
@@ -219,7 +230,7 @@ def test_first_order_energy_contactor_solves_with_coupled_solver() -> None:
         assert abs(b["H_in"] + b["Q"] - b["H_out"]) <= 1e-8 * abs(b["H_out"])
 
 
-def test_electrolyte_inlet_refuses_structural_zero_ion_with_live_ion() -> None:
+def test_electrolyte_inlet_zero_ion_with_live_ion() -> None:
     from engine_inputs import packet_root
 
     from epcsaft_pse.mscontactor import _inlet_enthalpy
@@ -241,8 +252,8 @@ def test_electrolyte_inlet_refuses_structural_zero_ion_with_live_ion() -> None:
     st.flow["potassium-cation"].fix(0.0)  # structural zero ion
     st.flow["chloride-anion"].set_value(1.0)
     m.fs.stage = p.Block()
-    with pytest.raises(ValueError, match=r"structurally zero ion.*G1, tannerpolley/epcsaft#516"):
-        _inlet_enthalpy(
+    def inlet() -> Any:
+        return _inlet_enthalpy(
             m.fs.stage,
             "aq_inlet_enthalpy",
             st,
@@ -251,6 +262,14 @@ def test_electrolyte_inlet_refuses_structural_zero_ion_with_live_ion() -> None:
             dict(zip(names, names, strict=True)),
             "chloride-anion",
         )
+
+    if caps.supports_zero_weight_properties():
+        st.flow["potassium-cation"].unfix()
+        assert np.isfinite(p.value(inlet()))
+        assert st.flow["potassium-cation"].lb is None
+    else:
+        with pytest.raises(ValueError, match=r"structurally zero ion.*G1, tannerpolley/epcsaft#516"):
+            inlet()
 
 
 def _datum_shifted_liquids() -> tuple[Case, eq.EquilibriumResult]:

@@ -139,19 +139,16 @@ At P° the mean coefficient equals the Engine's
 `Reference.activity(...).mean_ionic_log_molality_scale`. The log outputs scale at
 1 and activity at 1/|a|.
 
-The Engine evaluates ln φ_i^∞ as a value without temperature derivatives (Engine
-gap G1, tannerpolley/epcsaft#516). The block therefore freezes it at build into
-the mutable Params ln_activity_reference, evaluated at activity_temperature,
-which it takes from the state temperature. The temperature must be fixed at
-build. The activity rows evaluate the mixture at the same activity_temperature.
-After changing the fixed temperature, call `m.brine.refresh_activity_reference()`,
-or `refresh_activity_references(m)` for every such block below `m`. These are
-the only calls that write the reference. `check_activity_reference(m)`,
-initialize(), update_scaling() and the solver from `get_coupled_cyipopt_solver`
-only read it. They raise `ActivityReferenceError` when the temperature is
-unfixed or differs from activity_temperature by more than 1e-12·T. A raw
-`SolverFactory` solve does not run this check, so call
-`check_activity_reference(m)` before it.
+When the Engine provides `ionic_reference_asl_record`, the reference follows
+the live state temperature at 100000 Pa. Its derivatives enter the activity
+rows automatically. Refresh calls leave these live expressions unchanged.
+
+On Engine 0.2.2 the reference is frozen at the fixed build temperature.
+After changing it, call `m.brine.refresh_activity_reference()` or
+`refresh_activity_references(m)`. Initialization, scaling and the coupled
+solver raise `ActivityReferenceError` for an unfixed temperature or a change
+larger than 1e-12·T. Before a raw SolverFactory solve, call
+`check_activity_reference(m)` explicitly.
 
 ### WaterTAP nanofiltration and PrOMMiS ion exchange
 
@@ -171,16 +168,16 @@ not electroneutral, so passing them raises `ValueError`.
   slice, each partition equation pairs an Engine activity at the interface or
   permeate with a WaterTAP coefficient in the pore. The 1000 mol/m³ factor
   cancels in these ratios.
-- The activities use the fixed feed inlet temperature, through the frozen
-  reference above. No WaterTAP temperature variable is fixed, unfixed or
+- The activities use the feed inlet temperature, which can vary with live
+  reference support. No WaterTAP temperature variable is fixed, unfixed or
   constrained. WaterTAP defines no interface pressure, so the interface states
   use the inlet pressure, which enters only through the small Poynting term.
 - The adapter wraps `unit.initialize`. The wrapper first runs the read-only
   `check_activity_reference(unit)` and then calls WaterTAP's own `initialize`.
-  After changing the inlet temperature, call `refresh_activity_references(unit)`.
+  For a frozen reference, call `refresh_activity_references(unit)` after a temperature change.
 - `permittivity=True` sets the MCAS `dielectric_constant` to the Engine's
   `bulk_relative_permittivity` at the inlet (T, P, x), which is value-only
-  (Engine gap G2). The refresh call above updates it as well. The unit needs its
+  (Engine gap G2). This option still requires fixed temperature and explicit refresh. The unit needs its
   own MCAS parameter block, and the adapter raises if any state outside the unit
   shares it. `audit()` reports the point used.
 - `detach()` removes everything the adapter built, including MCAS properties it
@@ -226,9 +223,20 @@ caloric records are available. Bound output variables retain their own units.
 For two fluid phases, set identity_component to the species richer in the first
 phase. Supply minimum_gap for a required mole-fraction separation (the default
 is one machine epsilon). Pass an Engine Continuation to set continuation controls.
-The Engine evaluates the declared supports and reports its cause if phases
-merge or a declared solid disappears. For solid onset use the property-mode
-saturation_index.
+The default v9 record requires declared solids to remain present. With a
+compatible Engine, request `("phase_enthalpy", phase)` or
+`("solid_enthalpy", solid)` for extensive contributions in J and
+`("solid_saturation_index", solid)` for the base-10 saturation index.
+These callbacks load only when requested.
+
+Set `candidate_solids=True` on the equilibrium block, conserved property
+package or isothermal VL contactor to request a v10 record. Declare uniquely
+named free solids and disable warm starts. A single liquid or a liquid and
+neutral vapor can coexist with these candidates. Each strictly absent solid
+has zero amount and zero amount derivatives. At a switch a smooth derivative
+can be unavailable. The cold audit compares each bound amount to a new
+native solve and multiplies the native index by ln 10 to check log
+supersaturation and its product with the solid amount.
 
 A charged model derives the counter-ion feed from the independent species
 totals. A neutral model uses all species totals or an explicit feed_offset
@@ -260,8 +268,8 @@ inventory appears in no other phase. With `water_basis=(inventory, kg/mol)` the
 Engine reads controls per kg water and the results are scaled back by the water
 mass.
 
-The parameter block compiles one equilibrium record at its problem feed, where
-every control must be positive, and every state block shares that record. States
+The parameter block compiles one equilibrium record at its problem feed.
+Every state block shares that record. States
 built with `has_phase_equilibrium` bind the Engine's true phase and solid amounts
 to `flow_mol_phase_comp_true` and project them onto `flow_mol_phase_comp`. A
 dependent inventory takes its flow term from its own state variable, so every
@@ -271,10 +279,12 @@ sensible liquid enthalpy of states with a live temperature (4.18 MJ/(m³ K)
 relative to 298.15 K).
 
 `initialize()` refuses a stream whose dependent inventory differs from its
-electroneutral value by more than 1e-10 of the charge scale, and an equilibrium
-state with a control at or below zero (Engine gap G1, tannerpolley/epcsaft#516).
-Build a block without a species to carry it as a structural zero. `audit()`
-reports each charge residual and, on the saturated branch, the Engine audit.
+electroneutral value by more than 1e-10 of the charge scale. Engine 0.2.2
+requires strictly positive controls. Engines with conserved trace insertion
+allow zero controls at the anchor and in the state when the absent species
+has one admitting phase and participates in no reaction or solid. Total feed
+and any water divisor must stay positive. `audit()` reports charge residuals
+and the Engine audit for active equilibrium rows.
 
 `carbonation_sle(model, solid, temperature=...)` returns these options for the
 Li₂CO₃ carbonation SLE: port inventories H2O, Li, Na, Cl and C, Engine controls
@@ -391,7 +401,7 @@ A disagreement identifies the affected phase and component.
 
 ### Isothermal vapor–liquid stages with solid removal
 
-Declare one `Free()` solid in the Engine problem, with a ln K(T) correlation,
+By default declare one `Free()` solid in the Engine problem with a ln K(T) correlation,
 a neutral reference and all nonzero formula species in the liquid support.
 Dissolution coefficients must be finite and nonnegative, with at least one
 positive coefficient. The adapter checks that the formula is charge neutral
@@ -403,14 +413,19 @@ loses νᵢ times this rate, multiplied by the species molar mass Mᵢ on mass
 ports. The solid contributes only this sink, including for a species shared
 with the vapor. Use the same reaction package with or without the solid.
 Incoming solids, solid holdup, two liquid phases with a solid, pinned amounts,
-multiple solids and solid energy balances are outside this interface.
+and solid energy balances are outside this interface.
+
+With `candidate_solids=True`, `stage.solid_removal[name]` tracks each
+candidate in mol/s. A species shared by several formulas loses the sum of
+their stoichiometric sinks in one liquid balance. A change of active solids
+is allowed when native replay confirms complementarity and outlet flows.
+The following fixed-branch rules apply to the default v9 mode.
 
 At attachment the adapter first solves the declared fluid pair without the
 solid. A natural-log saturation index above 1e-8 on the equilibrated liquid
 selects precipitation. Otherwise removal is fixed at exactly zero. A missing
 formula species gives zero activity product and a limiting index of −∞.
-A live feed coordinate at zero still lacks derivatives. Fix structural zeros
-or seed free coordinates with positive flows.
+Live zero feeds require the conserved trace support described above.
 
 If a fluid disappears in the solid-free calculation, precipitation may still
 retain both fluids. Only this topology event permits trying the free solid
@@ -436,7 +451,7 @@ applies only to the declared phases and leaves global stability untested.
 `adapt_mscontactor(..., energy=True)` frees each stage temperature (the primary
 liquid outlet temperature, started at `temperature`) and adds `stage.heat_duty`
 (W), fixed at 0 for an adiabatic stage. Both molar and mass stream flow bases
-are supported on nonreactive LL/VL stages and reactive VL stages. The streams
+are supported on LL and VL stages. Reactive LL requires phase enthalpy callbacks. The streams
 keep `has_energy_balance=False`, because the Engine owns one `SystemEnthalpy`
 basis across all admitted inlets, side feeds and outlets, with `heat_duty`
 counted once:
@@ -454,7 +469,7 @@ species; a missing inlet or stage caloric basis refuses attachment.
 - On vapor streams, H_in evaluates the compatible neutral vapor record for the
   declared vapor support on `phase="vapor"`, avoiding a two-phase branch on a
   single-phase gas.
-- On reactive VL stages, boundary and side liquid feeds must have fixed positive
+- On reactive stages, boundary and side liquid feeds must have fixed positive
   temperature and pressure and fixed nonnegative species flows with positive
   total flow, electroneutrality within `charge_tolerance`, and nonnegative
   eliminated counter-ion weight. Their validated electroneutral weights map
@@ -464,20 +479,24 @@ species; a missing inlet or stage caloric basis refuses attachment.
   balanced by their counter-ions without introducing live zero ASL controls.
   `check_reactive_inlets` verifies read-only before coupled solves that fixed
   temperature, pressure, electroneutrality and all inlet weights and flows
-  remain unmutated. Interstage reactive liquid streams close through the
-  upstream stage's `system_enthalpy − H_vapor` (refusing any free interstage
-  species initialized at exact 0 under G1) so no vanishing vapor phase is
-  evaluated on a two-phase branch.
+  remain unmutated. In VL the interstage liquid carries the upstream
+  `system_enthalpy − H_vapor`. In reactive LL each interstage inlet uses
+  the upstream `phase_enthalpy[stream]` directly, including in countercurrent
+  cascades. The stage balance uses the sum of both outlet enthalpies.
+  The audit checks this sum against the independent system row.
 
-Absent or zero-fixed species on property-mode inlets enter as the constant 0 (a
-structural zero), while a present free species initialized at exact 0 or a
-partially populated electrolyte inlet combining a structurally zero ion with a
-live ion is refused (Engine G1, tannerpolley/epcsaft#516). The vendored MEA
+With zero-weight property support, inlet enthalpy records retain zero flows.
+A live ionic insertion at zero ionic strength remains singular. Engine 0.2.2
+omits fixed zeros and refuses live zero coordinates and mixed structural-zero
+and live ions. The vendored MEA
 reactive VL stage check verifies the declared L+V adapter topology only:
 provider-source `DomainWarning` messages remain visible, and unrestricted
 stability reports a descending second-liquid trial (~98.9 wt% unloaded-basis
-MEA, outside the 30 wt% qualification). Reactive two-liquid stage energy
-(S4c-2) remains deferred.
+MEA, outside the 30 wt% qualification). The `examples.reactive_ll` fixture uses an unsalted
+hydronium model, temperature-dependent acid and water dissociation and three
+neutral caloric anchors. Its 293.15–323.15 K window tests numerical closure
+on the declared branch. The packet's fixed permittivity and the hydrated
+proton convention limit claims about experimental accuracy.
 
 ### Fixed-volume dynamics (`volume` and `energy=True`)
 
@@ -571,9 +590,9 @@ calls `check_dynamic_contactor(m)` before solving. Call it directly before
 using another solver. A changed grid, missing backward differences,
 missing or inactive closures or balances, or altered initial conditions
 require correction.
-A boundary or side-feed species fixed at zero when attached is omitted
-from the inlet enthalpy record. Rebuild the contactor before unfixing
-that flow or specifying a nonzero value at that time point.
+If the attached Engine omits a fixed zero from a boundary or side-feed
+enthalpy record, rebuild before changing that flow. The dynamic guard
+checks only omitted coordinates. Fixed reactive inlet guards still apply.
 
 Each stage uses the Engine split of its inventory at its own T and P.
 The phase volumes sum to V. The stored energy is **U = H − P V**, with

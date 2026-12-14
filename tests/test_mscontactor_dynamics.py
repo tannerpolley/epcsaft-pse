@@ -20,6 +20,7 @@ from test_conserved_properties import vlse
 from test_mscontactor_flows import C1C2, FluidStreamParameters, FluidStreamStateData
 from test_mscontactor_solids import _snapshot
 
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse import (
     adapt_mscontactor,
     check_dynamic_contactor,
@@ -512,7 +513,7 @@ def test_deleted_stage_equation_refused_before_solve(vessel: Vessel, name: str) 
 
 
 @pytest.mark.parametrize("side", [False, True])
-def test_structural_inlet_zero_requires_rebuild(vessel: Vessel, side: bool) -> None:
+def test_only_omitted_inlet_zeros_require_rebuild(vessel: Vessel, side: bool) -> None:
     m, args = _unit(vessel, stages=2 if side else 1)
     stream = next(iter(vessel.feeds))
     unit = m.fs.unit
@@ -526,6 +527,11 @@ def test_structural_inlet_zero_requires_rebuild(vessel: Vessel, side: bool) -> N
     solver = get_coupled_cyipopt_solver(m)
     check_dynamic_contactor(m)
     flow.fix(nominal)
+    if caps.supports_zero_weight_properties():
+        check_dynamic_contactor(m)
+        assert any(flow is v for c in m.component_data_objects(p.Constraint, active=True)
+                   if "enthalpy" in c.name for v in p.expr.identify_variables(c.body))
+        return
     with pytest.raises(ValueError, match="rebuild"):
         solver.solve(m)
     flow.fix(0)
