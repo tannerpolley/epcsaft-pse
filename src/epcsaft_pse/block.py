@@ -88,7 +88,7 @@ _G1 = (
 
 
 class ActivityReferenceError(RuntimeError):
-    """The frozen ionic activity reference no longer matches the fixed state temperature."""
+    """A frozen activity reference or permittivity no longer matches the fixed state temperature."""
 
 
 def _stoichiometry(z_first: int, z_second: int) -> tuple[int, int]:
@@ -104,8 +104,11 @@ def _activity_blocks(block: Any, active: bool | None) -> Iterator["EpcsaftBlockD
 
 def check_activity_reference(model: Any) -> None:
     """Raise ActivityReferenceError if an active block's activity reference is stale. Read-only."""
-    for b in _activity_blocks(model, active=True):
-        b._check_activity_reference()
+    for b in model.block_data_objects(active=True, descend_into=True):
+        if isinstance(b, EpcsaftBlockData):
+            b._check_activity_reference()
+        if (hook := b.__dict__.get("_epcsaft_check")) is not None:
+            hook()
 
 
 def refresh_activity_references(block_or_model: Any) -> None:
@@ -445,10 +448,12 @@ class EpcsaftBlockData(ProcessBlockData):
             + log(self._state[1] / STANDARD_PRESSURE)
         )
 
-    def _ln_activity(self, ion: str) -> Any:
+    def _molality(self, ion: str) -> Any:
         weights = self._composition.weights
-        molality = weights[ion] / (weights[self._activity_solvent] * self._solvent_molar_mass)
-        return self._ln_gamma(ion) + log(molality)
+        return weights[ion] / (weights[self._activity_solvent] * self._solvent_molar_mass)
+
+    def _ln_activity(self, ion: str) -> Any:
+        return self._ln_gamma(ion) + log(self._molality(ion))
 
     def _activity(self, name: str, index: Any) -> Any:
         if not self._activity_ions:
@@ -469,8 +474,9 @@ class EpcsaftBlockData(ProcessBlockData):
             return (nu_c * self._ln_gamma(cation) + nu_a * self._ln_gamma(anion)) / (nu_c + nu_a)
         if name == "ln_activity_coefficient":
             return self._ln_gamma(index)
-        ln_a = self._ln_activity(index)
-        return ln_a if name == "ln_activity" else exp(ln_a)
+        if name == "ln_activity":
+            return self._ln_activity(index)
+        return self._molality(index) * exp(self._ln_gamma(index))
 
     def _check_charge(self) -> None:
         comp = self._composition

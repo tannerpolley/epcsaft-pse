@@ -26,11 +26,14 @@ SALTS = ("halite", "sylvite")
 PATH = [(1, 1), (8, 1), (8, 4), (1, 8), (1, 1)]
 
 
-def _params() -> Any:
+def _params(*, omit_sylvite: bool = False) -> Any:
     case = salts(True)
+    chloride = {CL: 1, "halite": 1}
+    if not omit_sylvite:
+        chloride["sylvite"] = 1
     return flowsheet(
         model=case.model, problem=case.problem, candidate_solids=True,
-        inventories={"W": {WATER: 1}, "Na": {NA: 1, "halite": 1}, "Cl": {CL: 1, "halite": 1, "sylvite": 1}},
+        inventories={"W": {WATER: 1}, "Na": {NA: 1, "halite": 1}, "Cl": chloride},
         engine_controls=("W", "Na", "Cl"),
         feed_matrix={WATER: [1, 0, 0], NA: [0, 1, 0], K: [0, -1, 1], CL: [0, 0, 1]},
         phases={"brine": "Liq", "halite": "Sol", "sylvite": "Sol"},
@@ -65,6 +68,30 @@ def test_conserved_candidates_switch_on_one_record() -> None:
         print("SLE", na, k, audit["candidates"])
     state.flow_mol_phase_comp_true["Sol", "halite"].set_value(0.1)
     with pytest.raises(SaturationBranchError, match="candidate solid replay"):
+        check_saturation_branch(m)
+
+
+def test_candidate_chloride_projection_and_replay() -> None:
+    if not supports_candidate_solids():
+        with pytest.raises(ValueError, match="requires Engine v10"):
+            _params(omit_sylvite=True)
+        return
+    with pytest.raises(ValueError, match="Inventory Cl.*sylvite"):
+        _params(omit_sylvite=True)
+    m = _params()
+    params = m.fs.params
+    m.fs.state = params.build_state_block([0], has_phase_equilibrium=True, defined_state=True)
+    state = m.fs.state[0]
+    state.flow_mol_comp["Na"].fix(8)
+    state.flow_mol_comp["Cl"].fix(12)
+    state.initialize_state()
+    check_saturation_branch(m)
+    # Corrupt the projection after admission. Cold replay sees an unchanged Engine solution.
+    del params._inventories["Cl"]["sylvite"]
+    audit = state.audit()
+    assert audit["cold"]["status"] == "same"
+    assert audit["inventory_residuals"]["Cl"] == pytest.approx(2.14414, abs=5e-6)
+    with pytest.raises(SaturationBranchError, match="inventory Cl residual"):
         check_saturation_branch(m)
 
 

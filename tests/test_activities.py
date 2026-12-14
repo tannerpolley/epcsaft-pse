@@ -436,7 +436,7 @@ def test_zero_potassium_insertion() -> None:
     key = ("ln_activity_coefficient", K)
     m.b = EpcsaftBlock(
         model=held(ids), state={"temperature": 298.15, "pressure": P0}, composition=m.n,
-        counter_ion=CL, ion_floor=None, outputs={key: None},
+        counter_ion=CL, ion_floor=None, outputs={key: None, ("activity", K): None},
     )
     assert not m.n[K].fixed and m.n[K].lb == m.n[K].value == 0
     args = [298.15, P0, *weights, m.b._record, "4", "0"]
@@ -452,18 +452,27 @@ def test_zero_potassium_insertion() -> None:
     assert out(m, key) == pytest.approx(expected, rel=1e-10)
     m.obj = p.Objective(expr=m.b.outputs[key])
     nlp = PyomoNLP(m)
-    nlp.set_duals(np.ones(1))
+    assert out(m, ("activity", K)) == 0.0
+    gamma, activity = nlp.get_constraint_indices(
+        [m.b.output_constraints[key], m.b.output_constraints["activity", K]]
+    )
+    duals = np.zeros(2)
+    duals[gamma] = 1.0
+    nlp.set_duals(duals)
     base = nlp.get_primals().copy()
     k = nlp.get_primal_indices([m.n[K]])[0]
+    # The row is a_K - m_K exp(ln gamma_K), and n_W = 1 mol.
+    da_dm = -nlp.evaluate_jacobian().toarray()[activity, k] * molar_mass_water()
+    assert da_dm == pytest.approx(math.exp(expected), rel=1e-10)
     # Cl follows K through charge elimination. Compare the entire Hessian column.
-    exact = np.r_[nlp.evaluate_jacobian().toarray()[0, k], nlp.evaluate_hessian_lag().toarray()[:, k]]
+    exact = np.r_[nlp.evaluate_jacobian().toarray()[gamma, k], nlp.evaluate_hessian_lag().toarray()[:, k]]
     step = 2e-6
     readings = []
     for i in range(3):
         point = base.copy()
         point[k] += i * step
         nlp.set_primals(point)
-        readings.append(np.r_[nlp.evaluate_constraints(), nlp.evaluate_jacobian().toarray()[0]])
+        readings.append(np.r_[nlp.evaluate_constraints()[gamma], nlp.evaluate_jacobian().toarray()[gamma]])
     stencil = np.array([-3, 4, -1]) / (2 * step)
     fd = stencil @ readings
     rounding = 10 * np.finfo(float).eps * (abs(stencil) @ np.abs(readings))

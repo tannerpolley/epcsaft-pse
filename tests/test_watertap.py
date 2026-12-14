@@ -1,12 +1,15 @@
 """Design v3 S4a: Engine activities on a WaterTAP 1.8.0 DSPM-DE nanofiltration unit."""
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import epcsaft as engine
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from engine_inputs import packet_root, raw_ln_activity
+from epcsaft.parameters import parameter_document
 
 pytest.importorskip("watertap")
 from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
@@ -22,7 +25,11 @@ from watertap.unit_models.nanofiltration_DSPMDE_0D import (  # type: ignore[impo
     NanofiltrationDSPMDE0D,
 )
 
-from epcsaft_pse import ActivityReferenceError, refresh_activity_references
+from epcsaft_pse import (
+    ActivityReferenceError,
+    check_activity_reference,
+    refresh_activity_references,
+)
 from epcsaft_pse import _capabilities as caps
 from epcsaft_pse.watertap import adapt_nanofiltration_dspmde
 
@@ -181,6 +188,7 @@ def test_unfixed_inlet_temperature_requires_live_reference() -> None:
     if caps.ionic_reference_serializer() is not None:
         adapt(m)
         m.fs.unit.inlet.temperature[0].set_value(307.15)
+        check_activity_reference(m)
         assert p.value(m.fs.unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 307.15
         return
     original = structure(m)
@@ -205,6 +213,38 @@ def test_changed_temperature_refreshes_only_frozen_reference() -> None:
     assert p.value(unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 308.15
     solve(m)
     assert_engine_activity(unit)
+
+
+def test_value_only_permittivity_guards_inlet_temperature() -> None:
+    # Exercise the Archer-Wang water law on the same four-species adapter fixture.
+    doc: Any = parameter_document(packet_root(), [("held-2014-strategy2/1", tuple(SPECIES.values()))])
+    mea = json.loads((Path(__file__).parent / "data/mea/parameters.json").read_text())
+
+    def water_law(data: Any) -> Any:
+        return next(c for c in data["correlations"] if c["component_id"] == W and c["family"] == "relative_permittivity")
+
+    law = water_law(mea)
+    fields = ("form", "independent_variables", "constant", "reference_temperature", "terms", "correlation_id")
+    water_law(doc).update({k: law[k] for k in fields})
+    model = engine.Mixture(engine.Parameters.from_mapping(doc))
+    m = build_nf()
+    unit = m.fs.unit
+    adapter = adapt_nanofiltration_dspmde(unit, model=model, species=SPECIES, counter_ion="Cl_-", permittivity=True)
+    dielectric = m.fs.properties.dielectric_constant
+    assert p.value(dielectric) == pytest.approx(78.4104, abs=5e-5)
+    unit.inlet.temperature[0].fix(308.15)
+    with pytest.raises(ActivityReferenceError, match="permittivity"):
+        unit.initialize()
+    assert p.value(dielectric) == pytest.approx(78.4104, abs=5e-5)
+    refresh_activity_references(m)
+    check_activity_reference(m)
+    assert adapter.permittivity is not None and adapter.permittivity["temperature"] == 308.15
+    assert p.value(dielectric) == pytest.approx(74.8736, abs=5e-5)
+    unit.inlet.temperature[0].unfix()
+    with pytest.raises(ActivityReferenceError, match="fixed inlet temperature"):
+        check_activity_reference(m)
+    adapter.detach()
+    check_activity_reference(m)
 
 
 def test_permittivity_and_detach_restore_davies() -> None:

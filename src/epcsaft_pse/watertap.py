@@ -84,6 +84,7 @@ class NanofiltrationAdapter:
             self._restore()  # a refused adaptation leaves the unit as it was
             raise
         if permittivity:
+            unit._epcsaft_check = self._check_permittivity
             unit._epcsaft_refresh = self._refresh_permittivity
         original = unit.initialize
 
@@ -128,12 +129,26 @@ class NanofiltrationAdapter:
         added.extend(n for n in state.component_map() if n not in before)
         self.states.append(state)
 
-    def _refresh_permittivity(self) -> None:
+    def _fixed_inlet(self) -> Any:
         inlet = self.unit.feed_side.properties_in[self.unit.flowsheet().time.first()]
         if not inlet.temperature.fixed:
             raise ActivityReferenceError(
                 f"{self.unit.name}: the Engine permittivity is value-only and needs a fixed inlet temperature."
             )
+        return inlet
+
+    def _check_permittivity(self) -> None:
+        temperature = value(self._fixed_inlet().temperature)
+        assert self.permittivity is not None
+        frozen = self.permittivity["temperature"]
+        if abs(temperature - frozen) > 1e-12 * abs(temperature):
+            raise ActivityReferenceError(
+                f"{self.unit.name}: inlet temperature {temperature} K differs from the permittivity "
+                f"reference {frozen} K. Call refresh_activity_references()."
+            )
+
+    def _refresh_permittivity(self) -> None:
+        inlet = self._fixed_inlet()
         inverse = {j: k for k, j in self.species.items()}
         flows = {k: value(inlet.flow_mol_phase_comp["Liq", k]) for k in self.species}
         charges = dict(zip(self.model.component_ids, self.model.parameters.charge_numbers, strict=True))
@@ -161,6 +176,7 @@ class NanofiltrationAdapter:
     def detach(self) -> None:
         """Remove the adapter rows and blocks, reactivate the MCAS rows and restore permittivity and initialize."""
         del self.unit.initialize
+        self.unit.__dict__.pop("_epcsaft_check", None)
         self.unit.__dict__.pop("_epcsaft_refresh", None)
         self._restore()
 

@@ -57,6 +57,7 @@ from pyomo.environ import units as u
 
 from .block import EpcsaftBlock, EpcsaftBlockData
 from .equilibrium import (
+    CANDIDATE_ATOL_PER_FEED,
     SATURATION_THRESHOLD,
     admits_trace,
     compile_record,
@@ -241,6 +242,12 @@ def check_saturation_branch(model: Any) -> None:
             report = b.audit()
             if report["cold"]["status"] != "same":
                 raise SaturationBranchError(f"{b.name}: candidate solid replay failed: {report['cold']}")
+            tolerance = CANDIDATE_ATOL_PER_FEED * sum(abs(value(n / RATE)) for n in b._species_flow.values())
+            for k, residual in report["inventory_residuals"].items():
+                if not abs(residual) <= tolerance:
+                    raise SaturationBranchError(
+                        f"{b.name}: inventory {k} residual {residual:g} mol/s exceeds {tolerance:g} mol/s"
+                    )
         elif b.params._guard:
             index = b.saturation_index()
             if (index > SATURATION_THRESHOLD) != b.precipitating:
@@ -318,6 +325,15 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
         for k, row in inventories.items():
             if unknown := set(row) - set(ids) - set(solids):
                 raise ValueError(f"Inventory {k} names unknown Engine species or solids {sorted(unknown)}")
+            if cfg.candidate_solids:
+                for name, solid in solids.items():
+                    expected = sum(row.get(j, 0.0) * a for j, a in solid.formula.items())
+                    if not abs(row.get(name, 0.0) - expected) <= 1e-12:
+                        raise ValueError(f"Inventory {k} must project {name} with coefficient {expected:g}")
+                for reaction in problem.reactions:
+                    change = sum(row.get(j, 0.0) * a for j, a in reaction.stoichiometry.items())
+                    if not abs(change) <= 1e-12:
+                        raise ValueError(f"Inventory {k} is not conserved by reaction {reaction.name}")
         controls = tuple(cfg.engine_controls or ())
         dependent = dict(cfg.dependent_inventories)
         if set(controls) & set(dependent) or set(controls) | set(dependent) != set(inventories):
