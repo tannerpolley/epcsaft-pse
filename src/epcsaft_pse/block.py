@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from epcsaft import GAS_CONSTANT_J_PER_MOL_K, DensityBranch, Mixture
 from epcsaft.idaes import (
     PropertyExternalFunction,
+    asl_library,
     check_endpoint,
     property_configuration,
 )
@@ -22,6 +23,7 @@ from pyomo.environ import (  # type: ignore[import-untyped]
 from pyomo.environ import (
     Block,
     Constraint,
+    Expression,
     Param,
     Var,
     exp,
@@ -33,6 +35,7 @@ from pyomo.environ import (
 )
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
+from ._capabilities import ionic_reference_serializer
 from .composition import magnitude, map_composition
 from .equilibrium import EQUILIBRIUM_UNITS, EquilibriumRows, OutputKey
 
@@ -354,9 +357,22 @@ class EpcsaftBlockData(ProcessBlockData):
         mw = cfg.model.parameters.molar_masses[position]
         if mw <= 0:
             raise ValueError(f"Solvent {solvent} requires an Engine molar mass for molality")
+        self._activity_solvent, self._activity_ions, self._solvent_molar_mass = solvent, ions, mw
+        serializer = ionic_reference_serializer()
+        if serializer is not None:
+            self.ionic_reference = PropertyExternalFunction(
+                library=str(asl_library()), function="epcsaft_ionic_reference"
+            )
+            self.activity_temperature = Expression(expr=self._state[0])
+            self.ln_activity_reference = Expression(ions)
+            for ion, kwargs in self._reference_pairs():
+                record = serializer(cfg.model, **kwargs)
+                self.ln_activity_reference[ion] = self.ionic_reference(
+                    self._state[0], STANDARD_PRESSURE, record, "0"
+                )
+            return
         if not self._temperature_fixed():
             raise ActivityReferenceError(f"{self.name}: activity outputs require a fixed temperature. {_G1}")
-        self._activity_solvent, self._activity_ions, self._solvent_molar_mass = solvent, ions, mw
         self.activity_temperature = Param(
             mutable=True, initialize=value(self._state[0]), doc="Temperature of the ionic reference, K"
         )
@@ -365,31 +381,34 @@ class EpcsaftBlockData(ProcessBlockData):
         )
         self._write_activity_reference()
 
-    def _write_activity_reference(self) -> None:
-        # The only writer of activity_temperature and ln_activity_reference.
+    def _reference_pairs(self) -> Iterator[tuple[str, dict[str, Any]]]:
         comp = self._composition
         ids = dict(zip(comp.keys, self.config.model.component_ids, strict=True))
-        temperature = value(self._state[0])
         fractions = [1.0 if k == self._activity_solvent else 0.0 for k in comp.keys]
         cation = next(k for k in self._activity_ions if comp.charges[k] > 0)
         anion = next(k for k in self._activity_ions if comp.charges[k] < 0)
         # The infinite-dilution limit of one ion does not depend on its partner.
         for ion in self._activity_ions:
             pair = (ion, anion if comp.charges[ion] > 0 else cation)
-            reference = self.config.model.reference(
-                temperature,
-                STANDARD_PRESSURE,
-                solvent_fractions=fractions,
-                ions=(ids[pair[0]], ids[pair[1]]),
-                stoichiometry=_stoichiometry(comp.charges[pair[0]], comp.charges[pair[1]]),
-            )
+            yield ion, {
+                "solvent_fractions": fractions,
+                "ions": (ids[pair[0]], ids[pair[1]]),
+                "stoichiometry": _stoichiometry(comp.charges[pair[0]], comp.charges[pair[1]]),
+            }
+
+    def _write_activity_reference(self) -> None:
+        temperature = value(self._state[0])
+        for ion, kwargs in self._reference_pairs():
+            reference = self.config.model.reference(temperature, STANDARD_PRESSURE, **kwargs)
             self.ln_activity_reference[ion] = reference.log_fugacity[0]
         self.activity_temperature = temperature
 
     def refresh_activity_reference(self) -> None:
-        """Re-evaluate ln φ_i^∞(T, P°) at the current fixed temperature and set activity_temperature = T."""
+        """Refresh a frozen ionic reference. Live references already follow temperature."""
         if not self._activity_ions:
             raise ValueError(f"{self.name} has no activity outputs")
+        if hasattr(self, "ionic_reference"):
+            return
         if not self._temperature_fixed():
             raise ActivityReferenceError(
                 f"{self.name}: refresh_activity_reference requires a fixed temperature. {_G1}"
@@ -397,7 +416,7 @@ class EpcsaftBlockData(ProcessBlockData):
         self._write_activity_reference()
 
     def _check_activity_reference(self) -> None:
-        if not self._activity_ions:
+        if not self._activity_ions or hasattr(self, "ionic_reference"):
             return
         if not self._temperature_fixed():
             raise ActivityReferenceError(

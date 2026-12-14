@@ -10,6 +10,7 @@ import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from engine_inputs import packet_root
+from epcsaft import eos
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
 
@@ -20,7 +21,9 @@ from epcsaft_pse import (
     get_coupled_cyipopt_solver,
     refresh_activity_references,
 )
+from epcsaft_pse import _capabilities as caps
 
+K, MG = "potassium-cation", "magnesium-cation"
 W, LI, NA, CL = "water", "lithium-cation", "sodium-cation", "chloride-anion"
 BRINE = (W, LI, NA, CL)
 NACL = (W, NA, CL)
@@ -159,6 +162,8 @@ def directional_errors(m: Any, steps: tuple[float, ...]) -> dict[tuple[str, str,
     nlp = PyomoNLP(m)
     base = nlp.get_primals().copy()
     state = {"P": m.P, W: m.n[W], LI: m.n[LI], NA: m.n[NA]}
+    if not m.T.fixed:
+        state["T"] = m.T
     col = {k: nlp.get_primal_indices([v])[0] for k, v in state.items()}
     scale = np.ones(len(base))
     for k, v in state.items():
@@ -170,6 +175,8 @@ def directional_errors(m: Any, steps: tuple[float, ...]) -> dict[tuple[str, str,
         "Li→Na swap": unit[LI] - unit[LI][col[LI]] * np.eye(len(base))[col[NA]],
         "water": unit[W],
     }
+    if "T" in unit:
+        directions["T"] = unit["T"]
     keep = list(col.values())
     rows = nlp.get_constraint_indices([m.b.output_constraints[k] for k in MIXED_OUTPUTS])
     jac = nlp.evaluate_jacobian().toarray()
@@ -214,6 +221,8 @@ STEPS = (1e-3, 1e-4, 1e-5, 1e-6)
 @pytest.mark.parametrize("molality", [0.1, 4])
 def test_exact_first_and_second_derivatives(molality: float) -> None:
     m = brine({LI: molality / 2, NA: molality / 2})
+    if getattr(eos, "ionic_reference_asl_record", None) is not None:
+        m.T.unfix()
     for case, readings in directional_errors(m, STEPS).items():
         assert min(excess for _, excess in readings) <= 0, (case, readings)
         (e3, x3), (e4, x4) = readings[:2]
@@ -235,6 +244,7 @@ def square_solve(m: Any) -> Any:
 
 
 def test_reference_guard_is_read_only_until_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(eos, "ionic_reference_asl_record", raising=False)
     m = brine({NA: 1.0}, (MEAN_NACL,))
     frozen = reference_bits(m)
     calls = {
@@ -273,7 +283,8 @@ def test_reference_guard_is_read_only_until_refresh(monkeypatch: pytest.MonkeyPa
     assert p.value(m.n[NA]) == pytest.approx(1.0, rel=1e-8)
 
 
-def test_unfixed_temperature_refused_at_build() -> None:
+def test_unfixed_temperature_refused_at_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(eos, "ionic_reference_asl_record", raising=False)
     m = p.ConcreteModel()
     m.T = p.Var(initialize=298.15, units=u.K)
     with pytest.raises(ActivityReferenceError, match="G1"):
@@ -313,3 +324,166 @@ def test_first_order_mode_uses_limited_memory() -> None:
     result = square_solve(m)
     assert result.solver.termination_condition == p.TerminationCondition.optimal
     assert p.value(m.n[NA]) == pytest.approx(2.0, rel=1e-8)
+
+
+def test_serializer_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise ValueError("invalid ionic model")
+
+    monkeypatch.setattr(eos, "ionic_reference_asl_record", broken, raising=False)
+    with pytest.raises(ValueError, match="invalid ionic model"):
+        brine({NA: 1.0}, (MEAN_NACL,))
+
+
+def test_molality_mixed_multivalent_reference() -> None:
+    model = held((W, NA, MG, CL))
+    key = ("ln_mean_activity_coefficient", ("Mg", "Cl"))
+    m = p.ConcreteModel()
+    m.T = p.Var(initialize=298.15, units=u.K)
+    m.P = p.Var(initialize=P0, units=u.Pa)
+    options = {
+        "model": model, "state": {"temperature": m.T, "pressure": m.P},
+        "species": {"Na": NA, "Mg": MG, "Cl": CL, "w": W},
+        "composition": {"Na": 0.4, "Mg": 0.3, "Cl": 1.0}, "basis": "molality", "counter_ion": "Cl",
+        "outputs": {key: None, ("ln_activity", "Mg"): None},
+    }
+    live = getattr(eos, "ionic_reference_asl_record", None) is not None
+    if not live:
+        with pytest.raises(ActivityReferenceError, match="fixed temperature"):
+            m.b = EpcsaftBlock(**options)
+        m.del_component("b")
+        m.T.fix()
+    m.b = EpcsaftBlock(**options)
+    x = np.array([1 / molar_mass_water(), 0.4, 0.3, 1.0])
+    x /= x.sum()
+    for t, pressure in ((298.15, P0), (312.0, 3e6)):
+        m.T.set_value(t)
+        m.P.set_value(pressure)
+        if not live and t != 298.15:
+            with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+                check_activity_reference(m)
+        refresh_activity_references(m)
+        check_activity_reference(m)
+        m.b.initialize()
+        assert p.value(m.b.activity_temperature) == t
+        reference = model.reference(t, P0, solvent_fractions=[1, 0, 0, 0], ions=(MG, CL), stoichiometry=(1, 2))
+        phi = model.state(t, P=pressure, x=list(x), phase="liquid").log_fugacity_coefficient
+        assert phi is not None and reference.log_fugacity is not None
+        mg, cl = np.array(phi[2:]) - np.array(reference.log_fugacity) + math.log(x[0] * pressure / P0)
+        assert out(m, key) == pytest.approx((mg + 2 * cl) / 3, abs=1e-10, rel=0)
+        assert out(m, ("ln_activity", "Mg")) == pytest.approx(mg + math.log(0.3), abs=1e-10, rel=0)
+
+
+def test_temperature_optimization() -> None:
+    m = brine({NA: 1.0}, (MEAN_NACL,), T=298.15)
+    m.T.unfix()
+    if getattr(eos, "ionic_reference_asl_record", None) is None:
+        with pytest.raises(ActivityReferenceError, match="fixed temperature"):
+            m.b.initialize()
+        return
+    m.T.setlb(295)
+    m.T.setub(315)
+    m.P.fix()
+    m.n.fix()
+    target = engine_mean(305.0, 1.0)
+    m.obj = p.Objective(expr=(100 * (m.b.outputs[MEAN_NACL] - target)) ** 2)
+    nlp = PyomoNLP(m)
+    slope = nlp.evaluate_jacobian().toarray()[0, nlp.get_primal_indices([m.T])[0]]
+    assert math.isfinite(slope) and slope != 0
+    result = get_coupled_cyipopt_solver(m).solve(m)
+    assert result.solver.termination_condition == p.TerminationCondition.optimal
+    assert p.value(m.T) == pytest.approx(305.0, abs=1e-5, rel=0)
+
+
+def test_reference_pressure_and_temperature_actions() -> None:
+    m = brine({NA: 1.0}, (MEAN_NACL,))
+    serialize = getattr(eos, "ionic_reference_asl_record", None)
+    if serialize is None:
+        assert m.b.ln_activity_reference.mutable and m.b.activity_temperature.mutable
+        assert not hasattr(m.b, "ionic_reference")
+        return
+    model = held(NACL)
+    kwargs: Any = {"solvent_fractions": [1, 0, 0], "ions": (NA, CL), "stoichiometry": (1, 1)}
+    record = serialize(model, **kwargs)
+    f, g, h = m.b.ionic_reference.evaluate_fgh([298.15, P0, record, "0"], fgh=2)
+
+    def closed(dt: float, dp: float) -> float:
+        ref = model.reference(298.15 + dt, P0 + dp, **kwargs)
+        assert ref.log_fugacity is not None
+        return ref.log_fugacity[0]
+
+    center = closed(0, 0)
+    assert f == pytest.approx(center, rel=1e-10)
+    differences = []
+    for dt, dp in ((2.0, 8000.0), (1.0, 4000.0), (0.5, 2000.0)):
+        th, tl = closed(dt, 0), closed(-dt, 0)
+        ph, pl = closed(0, dp), closed(0, -dp)
+        mixed = sum(i * j * closed(i * dt, j * dp) for i in (-1, 1) for j in (-1, 1))
+        differences.append(np.array([
+            (th - tl) / (2 * dt), (ph - pl) / (2 * dp), (th - 2 * center + tl) / dt**2,
+            mixed / (4 * dt * dp), (ph - 2 * center + pl) / dp**2,
+        ]))
+    coarse, medium, fine = differences
+    assert np.all(abs(fine - medium) < abs(medium - coarse))
+    assert np.all(abs(fine - [*g[:2], *h[:3]]) <= abs(fine - medium) / 2)
+
+
+def test_zero_potassium_insertion() -> None:
+    ids = (W, NA, K, MG, CL)
+    weights = [1.0, 0.1, 0.0, 0.1, 0.3]
+    m = p.ConcreteModel()
+    m.n = p.Var(ids, initialize=dict(zip(ids, weights, strict=True)), bounds=(0, None), units=u.mol)
+    key = ("ln_activity_coefficient", K)
+    m.b = EpcsaftBlock(
+        model=held(ids), state={"temperature": 298.15, "pressure": P0}, composition=m.n,
+        counter_ion=CL, ion_floor=None, outputs={key: None},
+    )
+    assert not m.n[K].fixed and m.n[K].lb == m.n[K].value == 0
+    args = [298.15, P0, *weights, m.b._record, "4", "0"]
+    if not caps.supports_zero_weight_properties():
+        with pytest.raises(RuntimeError, match="epcsaft_property:(invalid_input|support_insertion)"):
+            m.b.pressure_property.evaluate_fgh(args, fgh=2)
+        return
+    m.b.initialize()
+    state = held(ids).state(298.15, P=P0, x=list(np.array(weights) / sum(weights)), phase="liquid")
+    phi = state.log_fugacity_coefficient
+    assert phi is not None and phi[2] is not None
+    expected = phi[2] - p.value(m.b.ln_activity_reference[K]) - math.log(sum(weights))
+    assert out(m, key) == pytest.approx(expected, rel=1e-10)
+    m.obj = p.Objective(expr=m.b.outputs[key])
+    nlp = PyomoNLP(m)
+    nlp.set_duals(np.ones(1))
+    base = nlp.get_primals().copy()
+    k = nlp.get_primal_indices([m.n[K]])[0]
+    # Cl follows K through charge elimination. Compare the entire Hessian column.
+    exact = np.r_[nlp.evaluate_jacobian().toarray()[0, k], nlp.evaluate_hessian_lag().toarray()[:, k]]
+    step = 2e-6
+    readings = []
+    for i in range(3):
+        point = base.copy()
+        point[k] += i * step
+        nlp.set_primals(point)
+        readings.append(np.r_[nlp.evaluate_constraints(), nlp.evaluate_jacobian().toarray()[0]])
+    stencil = np.array([-3, 4, -1]) / (2 * step)
+    fd = stencil @ readings
+    rounding = 10 * np.finfo(float).eps * (abs(stencil) @ np.abs(readings))
+    bound = np.r_[1e-6, np.full(len(base), 1e-5)] * abs(exact) + rounding
+    assert np.isfinite(exact).all() and np.all(abs(fd - exact) <= bound)
+    # Finite ln gamma does not make ln(m_K) finite.
+    with pytest.raises(ValueError, match="math domain error"):
+        p.value(m.b._ln_activity(K))
+
+
+def test_singular_zero_strength_ion_derivative_refused() -> None:
+    m = p.ConcreteModel()
+    m.salt = p.Var(initialize=0, bounds=(0, None), units=u.mol)
+    m.b = EpcsaftBlock(
+        model=held(NACL), state={"temperature": 298.15, "pressure": P0},
+        composition={W: 1 * u.mol, NA: m.salt, CL: m.salt}, counter_ion=CL,
+        ion_floor=None, outputs={("ln_fugacity_coefficient", NA): None},
+    )
+    assert m.salt.lb == m.salt.value == 0
+    with pytest.raises(ValueError, match="no activity outputs"):
+        m.b.refresh_activity_reference()
+    with pytest.raises(RuntimeError, match="epcsaft_property:support_insertion"):
+        m.b.pressure_property.evaluate_fgh([298.15, P0, 1.0, 0.0, 0.0, m.b._record, "3", "0"], fgh=2)
