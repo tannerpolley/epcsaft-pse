@@ -24,6 +24,7 @@ from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 
 from epcsaft_pse import ActivityReferenceError, EpcsaftBlock
+from epcsaft_pse import _capabilities as caps
 
 EXACT = "osmotic_pressure"
 ESTIMATE = "osmotic_pressure_constant_volume"
@@ -558,9 +559,12 @@ def test_renamed_solvent_molality_and_fixed_ionic_reference() -> None:
     for t in (298.15, 310):
         if t != 298.15:
             m.T.fix(t)
-            with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
-                m.b.initialize()
-            m.b.refresh_activity_reference()
+            if caps.ionic_reference_serializer() is None:
+                with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+                    m.b.initialize()
+                m.b.refresh_activity_reference()
+            else:
+                assert p.value(m.b.activity_temperature) == t
         m.b.initialize()
         reference = model.reference(t, 1e5, solvent_fractions=[0, 1, 0], ions=NACL[1:], stoichiometry=(1, 1))
         phi = model.state(t, P=3e6, x=x, phase="liquid").log_fugacity_coefficient

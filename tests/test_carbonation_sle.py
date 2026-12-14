@@ -44,6 +44,7 @@ from epcsaft_pse import (
     get_coupled_cyipopt_solver,
     salt_coordinate,
 )
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse.equilibrium import compile_record
 from epcsaft_pse.properties import ConservedEquilibriumStateData
 
@@ -156,8 +157,15 @@ def test_build_refuses_a_charged_column_a_misplaced_sodium_and_a_boundary_anchor
         flowsheet(feed_matrix=charged)
     with pytest.raises(ValueError, match="Dependent inventory Na may appear only in Sol"):
         flowsheet(dependent_inventories={"Na": "Sol"})
-    with pytest.raises(ValueError, match="interior"):
-        flowsheet(**carbonation_sle(model, li2co3, temperature=T, anchor_mol_kg={"Cl": 0.0}))
+    zero = carbonation_sle(model, li2co3, temperature=T, anchor_mol_kg={"Cl": 0.0})
+    if caps.supports_zero_feed_trace():
+        m = flowsheet(**zero)
+        for i, state in states(m, [per_kg(n, 1.30, 1.15) for n in (0.0, 1.0)]).items():
+            expected = S1["reference"]["carbonation"]["reference_feed"]["anchor_1_mol_kg"][str(float(i))]
+            within(solid(state), expected, ATOL_PER_FEED * sum(per_kg(float(i), 1.30, 1.15).values()))
+    else:
+        with pytest.raises(ValueError, match="interior"):
+            flowsheet(**zero)
 
 
 def test_record_anchored_at_zero_nacl_is_refused_off_anchor() -> None:
@@ -187,14 +195,14 @@ def test_solid_matches_the_s1_single_control_record(nacl: float) -> None:
     flows = per_kg(nacl, 1.30, 1.15, chloride=nacl > 0)
     atol = ATOL_PER_FEED * sum(flows.values())
     if nacl == 0:
-        # The shared five-species record gives Cl = 0 as a value (G1: no derivatives) ...
+        # The shared five-species record gives Cl = 0 as a value on either Engine ...
         m = flowsheet()
         m.fs.probe = m.fs.params.build_state_block([0], has_phase_equilibrium=True, defined_state=True)
         for k, n in (flows | {"Cl": 0.0}).items():
             m.fs.probe[0].flow_mol_comp[k].fix(n)
         value_only = pe.value(m.fs.probe[0].equilibrium._expressions["solid_amount", "Li2CO3"])
         within(value_only, expected, atol, "Cl = 0 value on the shared record")
-        # ... and a state solves only on the chloride-free block, where Cl is a structural zero.
+        # ... and the original structural-zero comparison remains independent of trace support.
         m = flowsheet(chloride=False)
     else:
         m = flowsheet()
@@ -347,10 +355,15 @@ def test_feed_charge_error_raises_at_initialize_and_is_audited() -> None:
     m.fs.reactor.initialize()  # within 1e-10 of the charge scale
 
 
-def test_live_chloride_must_be_positive_and_a_chloride_free_block_solves() -> None:
+def test_live_chloride_trace_and_structural_zero() -> None:
     m = routing(1.30, nacl=0.0)
-    with pytest.raises(ValueError, match="tannerpolley/epcsaft#516"):
+    if caps.supports_zero_feed_trace():
         m.fs.reactor.initialize()
+        state = m.fs.reactor.control_volume.properties_out[0]
+        assert pe.value(state.flow_mol_phase_comp["Liq", "Cl"]) == 0
+    else:
+        with pytest.raises(ValueError, match="tannerpolley/epcsaft#516"):
+            m.fs.reactor.initialize()
     m = routing(1.30, nacl=0.0, chloride=False)
     m.fs.reactor.initialize()
     solve(m)

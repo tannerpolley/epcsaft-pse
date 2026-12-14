@@ -5,10 +5,8 @@ material-flow terms. Mass flows convert to the Engine's one-second molar batch u
 declared physical species molar masses (kg/mol) and project back to port units at
 stage outlets.
 
-With ``energy=True`` each nonreactive LL/VL or reactive VL stage (molar or mass flow
-basis) frees its stage temperature and closes ``Σ H_in + heat_duty == system_enthalpy``
-once on the Engine's single ``SystemEnthalpy`` basis. Reactive two-liquid stage energy
-(S4c-2) remains deferred.
+With ``energy=True`` each stage frees its temperature and closes one balance on the
+Engine's completed reference basis. Reactive LL requires phase enthalpy callbacks.
 """
 
 from collections.abc import Mapping, Sequence
@@ -69,6 +67,7 @@ def adapt_mscontactor(
     molar_masses: Mapping[str, Any] | None = None,
     counter_ion: str | None = None,
     energy: bool = False,
+    candidate_solids: bool = False,
     volume: Any = None,
     initial_holdup: Any = None,
     outlet_closure: Any = None,
@@ -91,10 +90,11 @@ def adapt_mscontactor(
     both streams. Mass-flow streams map kg/s ↔ mol/s through declared physical species molar
     masses (stream ``mw_comp``, ``molar_masses``, or Engine parameters in kg/mol).
 
-    With ``energy=True`` (nonreactive LL/VL and reactive VL stages in molar or mass flow
-    bases; reactive two-liquid S4c-2 remains deferred), the stage temperature is free and
-    ``stage.heat_duty`` (W) is fixed at 0 (adiabatic), closing one ``SystemEnthalpy``
-    balance per stage while preserving Engine G1 zero-support refusals.
+    With ``energy=True``, the stage temperature is free and ``stage.heat_duty`` (W)
+    is fixed at zero. Reactive LL routes upstream ``phase_enthalpy[stream]`` in W
+    directly to the next stage. External reactive liquids must be fixed.
+    Isothermal VL accepts free solid candidates with ``candidate_solids=True``
+    on Engines supporting v10 records.
     """
     if other := options.keys() - {
         "derivatives",
@@ -120,8 +120,12 @@ def adapt_mscontactor(
         if not problem.reactions and (counter_ion is not None or any(model.parameters.charge_numbers)):
             raise ValueError("Nonreactive fixed-volume stages require neutral species and no counter_ion")
     solids = problem.solids
-    problem = admit_solid(problem, model=model, energy=energy)
+    problem = admit_solid(problem, model=model, energy=energy, candidate_solids=candidate_solids)
+    if candidate_solids:
+        options["candidate_solids"] = True
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
+    if volume is not None and problem.reactions and all(p.kind == "liquid" for p in declared_phases):
+        raise ValueError("Dynamic two-liquid stages require a nonreactive problem")
     native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
         model=model,
@@ -180,5 +184,5 @@ def adapt_mscontactor(
         )
     _install_reactions(unit, package, phases)
     if solids:
-        install_sinks(unit, canonical_streams[0], solids[0], names, resolved_masses)
+        install_sinks(unit, canonical_streams[0], solids, names, resolved_masses)
     return ContactorEquilibrium(unit.equilibrium_stages, tuple(imposed), matrix)

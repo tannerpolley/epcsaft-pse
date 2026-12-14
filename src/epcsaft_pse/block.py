@@ -158,6 +158,7 @@ class EpcsaftBlockData(ProcessBlockData):
         ("index", ()),
         ("solids", ()),
         ("warm_start", False),
+        ("candidate_solids", False),
         ("ion_floor", 1e-20),
         ("charge_tolerance", 1e-6),
         ("_allow_uneliminated_charge", False),
@@ -173,6 +174,8 @@ class EpcsaftBlockData(ProcessBlockData):
         cfg = self.config
         if cfg.mode not in ("property", "equilibrium"):
             raise ValueError(f"Unknown EpcsaftBlock mode {cfg.mode!r}")
+        if cfg.candidate_solids and cfg.mode != "equilibrium":
+            raise ValueError("candidate_solids requires equilibrium mode")
         if cfg.warm_start and cfg.mode != "equilibrium":
             raise ValueError("warm_start requires equilibrium mode")
         self._derivatives = cfg.derivatives
@@ -208,7 +211,7 @@ class EpcsaftBlockData(ProcessBlockData):
             name, index = key
             if name not in units:
                 raise ValueError(f"Unknown {cfg.mode} output {name!r}")
-            unit = units[name] / u.s if self._stage_flows else units[name]
+            unit = units[name] / u.s if self._stage_flows and name != "solid_saturation_index" else units[name]
             expr = self._equilibrium.row(key) if self._equilibrium else self._property(name, index)
             if var is None:
                 column = self.generated.component(name)

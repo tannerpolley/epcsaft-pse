@@ -7,12 +7,13 @@ electroneutral, so every control stays nonnegative while the true species follow
 the stream. A dependent inventory is carried by one phase and takes its flow term
 from its own state variable, which gives every balance row its own pivot.
 
-The parameter block compiles one ASL record at an interior anchor and every state
+The parameter block compiles one ASL record at the declared anchor and every state
 block shares it. States built with ``has_phase_equilibrium`` bind the Engine's
 true phase and solid amounts in ``flow_mol_phase_comp_true`` through an
 equilibrium-mode ``EpcsaftBlock``. A package with one liquid and one free solid
 chooses the saturated or undersaturated branch at ``initialize()`` from the liquid
-saturation index; ``check_saturation_branch`` re-checks that choice after a solve.
+saturation index. With ``candidate_solids=True`` the record binds all free solid
+amounts continuously. The post-solve check replays their complementarity.
 
 With ``enthalpy="system"`` a state carries the record's total system enthalpy as
 ``enth_flow`` (W, one 1 s batch) on the package's liquid phase. It is a total
@@ -21,7 +22,7 @@ refuses every consumer but a control-volume or mixer total enthalpy balance.
 """
 
 from collections.abc import Mapping
-from math import ulp
+from math import isfinite, ulp
 from typing import TYPE_CHECKING, Any
 
 from epcsaft import Mixture
@@ -55,7 +56,13 @@ from pyomo.environ import Constraint, Expression, Param, Var, value  # type: ign
 from pyomo.environ import units as u
 
 from .block import EpcsaftBlock, EpcsaftBlockData
-from .equilibrium import compile_record, feed_amounts
+from .equilibrium import (
+    SATURATION_THRESHOLD,
+    admits_trace,
+    compile_record,
+    feed_amounts,
+    require_candidates,
+)
 
 if TYPE_CHECKING:
     from idaes.core import ProcessBlock  # type: ignore[import-untyped]
@@ -70,10 +77,6 @@ if TYPE_CHECKING:
 
 
 RATE = u.mol / u.s
-# The saturated branch is chosen when the liquid saturation index exceeds this, at
-# initialize() and in check_saturation_branch alike. It sits below the parity trace
-# scale: at 3 mol/kg NaCl, SI = 1e-10 corresponds to 3e-12 mol/kg solid.
-SATURATION_THRESHOLD = 1e-8
 # A fixed feed is charge-checked, never projected: |residual| <= CHARGE_RTOL·Σ|z_j|·n_j.
 CHARGE_RTOL = 1e-10
 # Last 0.1 mol/kg grid point below halite saturation at 343.15 K, as PrOMMiS a2d8904
@@ -81,7 +84,7 @@ CHARGE_RTOL = 1e-10
 # (D1), so after the PrOMMiS migration PrOMMiS imports the bound from here.
 MAX_NACL_MOL_KG = 6.0
 _G1 = (
-    "a live composition coordinate at zero has no Engine derivatives (G1, tannerpolley/epcsaft#516); "
+    "this zero control needs a supported conserved trace (G1, tannerpolley/epcsaft#516); "
     "build the parameter block without that species and its control so it is a structural zero"
 )
 _KINDS = {"liquid": LiquidPhase, "vapor": VaporPhase}
@@ -230,9 +233,15 @@ class _ConservedEquilibriumData(EpcsaftBlockData):
 
 
 def check_saturation_branch(model: Any) -> None:
-    """Raise SaturationBranchError if a solved state's inlet changed sides of saturation. Read-only."""
+    """Verify the fixed branch or replay candidate complementarity at the solution. Read-only."""
     for b in model.block_data_objects(active=True, descend_into=True):
-        if isinstance(b, ConservedEquilibriumStateData) and b.config.has_phase_equilibrium and b.params._guard:
+        if not isinstance(b, ConservedEquilibriumStateData) or not b.config.has_phase_equilibrium:
+            continue
+        if b.params.config.candidate_solids:
+            report = b.audit()
+            if report["cold"]["status"] != "same":
+                raise SaturationBranchError(f"{b.name}: candidate solid replay failed: {report['cold']}")
+        elif b.params._guard:
             index = b.saturation_index()
             if (index > SATURATION_THRESHOLD) != b.precipitating:
                 branch = "saturated" if b.precipitating else "undersaturated"
@@ -268,6 +277,7 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
         "dependent_inventories",
         ConfigValue(default={}, doc="inventory -> the single IDAES phase that may carry it"),
     )
+    CONFIG.declare("candidate_solids", ConfigValue(default=False, domain=bool))
     CONFIG.declare("derivatives", ConfigValue(default="exact", doc="exact or first_order"))
 
     def build(self) -> None:
@@ -278,6 +288,8 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
             raise TypeError("model must be an epcsaft.Mixture")
         if not isinstance(problem, eq.Problem) or isinstance(problem.phases, eq.Discover):
             raise TypeError("problem must be an epcsaft.equilibrium.Problem with declared phases")
+        if cfg.candidate_solids:
+            require_candidates(problem)
         self._state_block_class = ConservedEquilibriumStateBlock
         ids = model.component_ids
         charges = dict(zip(ids, model.parameters.charge_numbers, strict=True))
@@ -351,10 +363,13 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
         amounts = feed_amounts(ids, [0.0] * len(ids), matrix, list(anchor.values()))
         if max(abs(amounts[j] - feed[j]) for j in ids) > 1e-10 * sum(abs(n) for n in feed.values()):
             raise ValueError("The problem feed lies outside the range of feed_matrix")
+        if water is not None and not anchor[water] > 0:
+            raise ValueError("The record water basis must be positive")
+        self._ids, self._charges, self._matrix = ids, charges, matrix
+        self._controls = controls
         scale = 1.0 if water is None else 1.0 / (anchor[water] * self._water[1])  # type: ignore[index]
         anchor_controls = [scale * q for q in anchor.values()]
-        if not all(x > 0 for x in anchor_controls):
-            raise ValueError(f"The record anchor must be interior, with every Engine control > 0: {_G1}")
+        self._check_controls(anchor_controls, "The record anchor must be interior")
         identity = cfg.identity_component
         self.record = compile_record(
             model,
@@ -365,13 +380,12 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
             anchor_controls,
             ids.index(identity) if isinstance(identity, str) else identity or 0,
             cfg.minimum_gap if cfg.minimum_gap is not None else (ulp(1.0) if len(fluids) == 2 else 0.0),
-            warm_start=False,
+            warm_start=False, candidate_solids=cfg.candidate_solids,
         )
-        self._ids, self._charges, self._matrix = ids, charges, matrix
-        self._controls, self._dependent, self._inventories = controls, dependent, inventories
+        self._dependent, self._inventories = dependent, inventories
         self._phases, self._fluids, self._solids = phases, fluids, solids
         free = [s for s in solids.values() if isinstance(s.amount, eq.Free)]
-        self._guard = len(fluids) == 1 and bool(free)
+        self._guard = not cfg.candidate_solids and len(fluids) == 1 and bool(free)
         if self._guard and len(solids) != 1:
             raise ValueError("The saturation branch guard supports one liquid with one free solid")
         if cfg.enthalpy not in (None, "system"):
@@ -394,6 +408,20 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
     def species_amounts(self, controls: Any) -> dict[str, float]:
         """True species amounts of the feed map at Engine control values."""
         return feed_amounts(self._ids, [0.0] * len(self._ids), self._matrix, list(controls))
+
+    def _check_controls(self, controls: list[float], label: str) -> None:
+        amounts = self.species_amounts(controls)
+        for i, (key, n) in enumerate(zip(self._controls, controls, strict=True)):
+            if not isfinite(n) or n < 0:
+                raise ValueError(f"{label}: Engine control {key} must be finite and nonnegative, got {n:g}")
+            if n == 0:
+                absent = [j for j, row in zip(self._ids, self._matrix, strict=True) if row[i] and amounts[j] == 0]
+                if (self._water is not None and key == self._water[0]) or not absent or not all(
+                    admits_trace(self.config.problem, j) for j in absent
+                ):
+                    raise ValueError(f"{label}: Engine control {key} = {n:g}; {_G1}")
+        if not all(isfinite(n) and n >= 0 for n in amounts.values()) or not 0 < sum(amounts.values()) < float("inf"):
+            raise ValueError(f"{label}: expected nonnegative species and positive total feed")
 
     def engine_controls_of(self, flows: Mapping[str, float]) -> list[float]:
         """Engine control values (per kg water with water_basis) of inventory amounts."""
@@ -524,6 +552,9 @@ class ConservedEquilibriumStateData(StateBlockData):
         self._pairs = list(keys.values())
         self.flow_mol_phase_comp_true = Var(self._pairs, units=RATE, initialize=0.0)
         true = self.flow_mol_phase_comp_true
+        if cfg.candidate_solids:
+            for name in params._solids:
+                true[params._phases[name], name].setlb(0)
         basis = self._basis
         self.equilibrium = _ConservedEquilibrium(
             model=cfg.model,
@@ -537,6 +568,7 @@ class ConservedEquilibriumStateData(StateBlockData):
             continuation=cfg.continuation,
             derivatives=cfg.derivatives,
             record=params.record,
+            candidate_solids=cfg.candidate_solids,
             _allow_uneliminated_charge=True,  # every feed_matrix column is neutral
             outputs={key: true[pair] if params._water is None else true[pair] / basis for key, pair in keys.items()},
         )
@@ -633,9 +665,7 @@ class ConservedEquilibriumStateData(StateBlockData):
         if not (self.config.has_phase_equilibrium or system):
             return
         params = self.params
-        for c in params._controls:
-            if not value(self.flow_mol_comp[c]) > 0:
-                raise ValueError(f"{self.name}: Engine control {c} = {value(self.flow_mol_comp[c]):g}; {_G1}")
+        params._check_controls([value(self.flow_mol_comp[c]) for c in params._controls], self.name)
         if params.config.admission is not None:
             params.config.admission(self)
         if system:
@@ -697,6 +727,12 @@ class ConservedEquilibriumStateData(StateBlockData):
             result["saturation"] = {"index": self.saturation_index(), "precipitating": self.precipitating}
         if self.equilibrium.active:
             result.update(self.equilibrium.audit())
+            if self.params.config.candidate_solids:
+                result["inventory_residuals"] = {
+                    k: value(self.flow_mol_comp[k] - sum(
+                        self._projected_flow(p, k) for p in self.params.phase_list
+                    )) for k in self.params._inventories
+                }
         return result
 
     def define_state_vars(self) -> dict[str, Any]:

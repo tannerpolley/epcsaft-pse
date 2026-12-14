@@ -23,6 +23,7 @@ from watertap.unit_models.nanofiltration_DSPMDE_0D import (  # type: ignore[impo
 )
 
 from epcsaft_pse import ActivityReferenceError, refresh_activity_references
+from epcsaft_pse import _capabilities as caps
 from epcsaft_pse.watertap import adapt_nanofiltration_dspmde
 
 W, LI, NA, CL = "water", "lithium-cation", "sodium-cation", "chloride-anion"
@@ -174,9 +175,14 @@ def test_pore_locations_refused(location: str) -> None:
         adapt(m, locations=("interface", location))
 
 
-def test_unfixed_inlet_temperature_refused_without_changes() -> None:
+def test_unfixed_inlet_temperature_requires_live_reference() -> None:
     m = build_nf()
     m.fs.unit.inlet.temperature[0].unfix()
+    if caps.ionic_reference_serializer() is not None:
+        adapt(m)
+        m.fs.unit.inlet.temperature[0].set_value(307.15)
+        assert p.value(m.fs.unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 307.15
+        return
     original = structure(m)
     with pytest.raises(ActivityReferenceError, match="fixed temperature"):
         adapt(m)
@@ -184,17 +190,18 @@ def test_unfixed_inlet_temperature_refused_without_changes() -> None:
     assert "initialize" not in m.fs.unit.__dict__
 
 
-def test_changed_temperature_needs_explicit_refresh() -> None:
+def test_changed_temperature_refreshes_only_frozen_reference() -> None:
     m = build_nf()
     unit = m.fs.unit
     adapt(m)
     solve(m)
     unit.inlet.temperature[0].fix(308.15)
-    values = snapshot(m)
-    with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
-        unit.initialize()
-    assert snapshot(m) == values  # refused before any WaterTAP work
-    refresh_activity_references(unit)
+    if caps.ionic_reference_serializer() is None:
+        values = snapshot(m)
+        with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+            unit.initialize()
+        assert snapshot(m) == values  # refused before any WaterTAP work
+        refresh_activity_references(unit)
     assert p.value(unit.feed_side.properties_in[0].epcsaft_activity.activity_temperature) == 308.15
     solve(m)
     assert_engine_activity(unit)

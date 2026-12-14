@@ -47,6 +47,9 @@ _EXACT_EQUILIBRIUM_FUNCTIONS = frozenset({
     "epcsaft_equilibrium_phase_component_amount",
     "epcsaft_equilibrium_solid_amount",
     "epcsaft_equilibrium_system_enthalpy",
+    "epcsaft_equilibrium_phase_enthalpy",
+    "epcsaft_equilibrium_solid_enthalpy",
+    "epcsaft_equilibrium_solid_saturation_index",
 })
 
 

@@ -40,6 +40,7 @@ from epcsaft_pse import (
     EpcsaftBlock,
     get_coupled_cyipopt_solver,
 )
+from epcsaft_pse import _capabilities as caps
 
 T = 298.15  # K
 P = 101325.0  # Pa
@@ -505,8 +506,14 @@ def test_pre_and_post_solve_guards_on_engine_only_path() -> None:
     m_act.b.outputs["ln_mean_activity_coefficient", NACL[1:]].fix(-0.4)
     solver = get_coupled_cyipopt_solver(m_act)
     m_act.T.fix(305.0)
-    with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
-        solver.solve(m_act)
+    if caps.ionic_reference_serializer() is None:
+        with pytest.raises(ActivityReferenceError, match="refresh_activity_reference"):
+            solver.solve(m_act)
+    else:
+        m_act.mol.fix()
+        m_act.b.outputs["ln_mean_activity_coefficient", NACL[1:]].unfix()
+        assert p.check_optimal_termination(solver.solve(m_act))
+        assert p.value(m_act.b.activity_temperature) == 305.0
 
     # Pre-solve system-enthalpy consumer guard.
     case = liquids()

@@ -1,4 +1,4 @@
-"""Stage energy balance of ``energy=True`` on the Engine's single ``SystemEnthalpy`` basis."""
+"""Stage balances with common-reference system and reactive liquid outlet enthalpies."""
 
 import math
 import re
@@ -27,13 +27,14 @@ from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-un
 from pyomo.environ import Block, Constraint, Param, Var, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 
+from .._capabilities import supports_phase_enthalpy, supports_zero_weight_properties
 from ..block import EpcsaftBlock, EpcsaftBlockData
 from ..composition import Composition, elimination_coefficients, magnitude
 from .flows import MOLAR_FLOW, to_molar_flow
 from .streams import fluid_phases
 
 _G1 = (
-    "a live composition coordinate at exact zero has no Engine derivatives (G1, tannerpolley/epcsaft#516). "
+    "this zero coordinate lacks Engine derivative support (G1, tannerpolley/epcsaft#516). "
     "Seed it strictly positive, or fix it at 0 to make it a structural zero"
 )
 _IDEAL_FORMS: dict[str, tuple[Any, int]] = {
@@ -45,32 +46,21 @@ _IDEAL_FORMS: dict[str, tuple[Any, int]] = {
 }
 
 
-def require_nonreactive(problem: eq.Problem) -> None:
-    if problem.reactions:
-        raise ValueError(
-            "energy=True on two-liquid stages supports nonreactive stages only; "
-            "reactive liquid-liquid stage energy (S4c-2) is deferred"
-        )
-
-
 def admit_energy_phases(problem: eq.Problem) -> Sequence[eq.Phase]:
-    """Admit nonreactive LL/VL and reactive VL phases for ``energy=True``; defer S4c-2 reactive LL."""
+    """Reactive LL needs each liquid's extensive enthalpy on the joint equilibrium reference."""
     declared = fluid_phases(problem)
-    kinds = {p.kind for p in declared}
-    if kinds == {"liquid"}:
-        require_nonreactive(problem)
-        return declared
+    if all(p.kind == "liquid" for p in declared) and problem.reactions and not supports_phase_enthalpy():
+        raise ValueError("This Engine supports nonreactive stages only for LL energy (S4c-2 needs phase_enthalpy)")
     if problem.reactions:
-        liq = next(p for p in declared if p.kind == "liquid")
-        assert liq.support is not None
-        liq_species = set(liq.support)
+        liquids = [p for p in declared if p.kind == "liquid"]
         for idx, reaction in enumerate(problem.reactions):
             r_name = reaction.name or idx
             for sp, coeff in reaction.stoichiometry.items():
-                if coeff and sp not in liq_species:
-                    raise ValueError(
-                        f"Reaction {r_name!r} species {sp!r} must belong to declared liquid support {liq.name!r}"
-                    )
+                for liq in liquids:
+                    if coeff and sp not in (liq.support or ()):
+                        raise ValueError(
+                            f"Reaction {r_name!r} species {sp!r} must belong to declared liquid support {liq.name!r}"
+                        )
     return declared
 
 
@@ -90,9 +80,14 @@ def free_stage_temperature(primary_out: Any, secondary_out: Any = None) -> Any:
     return stage_t
 
 
-def system_enthalpy_output(stage: Any) -> dict[tuple[str, None], Any]:
+def energy_outputs(stage: Any, problem: eq.Problem, native_phase: Mapping[str, str]) -> dict[Any, Any]:
     stage.system_enthalpy = Var(units=u.W, initialize=0.0, doc="Equilibrium system enthalpy of the stage feed")
-    return {("system_enthalpy", None): stage.system_enthalpy}
+    outputs: dict[Any, Any] = {("system_enthalpy", None): stage.system_enthalpy}
+    if problem.reactions and all(p.kind == "liquid" for p in fluid_phases(problem)):
+        stage.phase_enthalpy = Var(list(native_phase), units=u.W, initialize=0.0)
+        for stream, phase in native_phase.items():
+            outputs["phase_enthalpy", phase] = stage.phase_enthalpy[stream]
+    return outputs
 
 
 def check_reactive_inlets(model: Any) -> None:
@@ -109,8 +104,10 @@ def precheck_energy_inlets(
     phases: Mapping[str, str],
     names: Mapping[str, str],
     molar_masses: Mapping[str, float] | None,
+    reactive_liquids: Sequence[str] = (),
 ) -> None:
-    """Refuse unseeded zero free species on incoming energy states before stage initialization overwrites outlets."""
+    """Check incoming energy states before stage initialization overwrites outlets."""
+    internal = {id(out) for states in states_by_stage.values() for _, out, _ in states.values()}
     for t, e in stage_order:
         for s, (inlet, _, side) in states_by_stage[t, e].items():
             phase = phases[s]
@@ -120,6 +117,8 @@ def precheck_energy_inlets(
                 for attr in ("temperature", "pressure"):
                     if getattr(st, attr, None) is None:
                         raise ValueError(f"{st.name} needs {attr} for the energy=True inlet enthalpy")
+                # A reactive LL interstage inlet uses the upstream equilibrium row directly.
+                routed = s in reactive_liquids and id(st) in internal and len(reactive_liquids) == 2
                 total_flow = 0.0
                 for j in names:
                     if j not in st.component_list:
@@ -130,8 +129,14 @@ def precheck_energy_inlets(
                         raise ValueError(
                             f"{st.name}: species {j} flow must be finite and nonnegative, got {val_j:g} mol/s"
                         )
-                    if val_j == 0.0 and any(True for _ in identify_variables(term, include_fixed=False)):
+                    if val_j == 0.0 and not routed and not supports_zero_weight_properties() and any(
+                        True for _ in identify_variables(term, include_fixed=False)
+                    ):
                         raise ValueError(f"{st.name}: present free species {j} is initialized at 0; {_G1}")
+                    if s in reactive_liquids and id(st) not in internal and any(
+                        True for _ in identify_variables(term, include_fixed=False)
+                    ):
+                        raise ValueError(f"{st.name}: single-phase reactive inlet flow must be fixed")
                     total_flow += val_j
                 if not math.isfinite(total_flow) or total_flow <= 0.0:
                     raise ValueError(f"{st.name}: energy=True inlet requires positive total flow")
@@ -215,16 +220,16 @@ def _inlet_enthalpy(
 ) -> Any:
     """Σ_j n_j h_row1(T_in, P_in, x_in) of one nonreactive liquid or neutral vapor stream, W.
 
-    A species fixed at exact zero, or outside the stream, enters the phase model record as the constant 0
-    (a structural zero): it is not a coordinate, so live T, P and neutral species have derivatives.
-    On an electrolyte model, combining a structurally zero ion with a live ion is refused at build time
-    (Engine G1, tannerpolley/epcsaft#516).
+    Retain zero flows in the Engine chart when it supports zero-weight actions.
+    On the floor Engine, fixed zeros are structural omissions and a missing ion
+    cannot be combined with live ions.
     """
     for attr in ("temperature", "pressure"):
         if getattr(state, attr, None) is None:
             raise ValueError(f"{state.name} needs {attr} for the energy=True inlet enthalpy")
     charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
     flows, present = {}, set()
+    zero_support = supports_zero_weight_properties()
     zero_ions, live_ions = [], []
     for j in names:
         term = (
@@ -234,7 +239,7 @@ def _inlet_enthalpy(
         )
         live = term is not None and any(True for _ in identify_variables(term, include_fixed=False))
         charged = charges[names[j]] != 0
-        if term is not None and value(term) != 0:
+        if term is not None and (value(term) != 0 or zero_support):
             flows[j] = term
             present.add(j)
             if charged and live:
@@ -245,9 +250,11 @@ def _inlet_enthalpy(
             flows[j] = 0 * MOLAR_FLOW
             if charged:
                 zero_ions.append(j)
-    if not present:
+    if zero_support and live_ions and not any(value(flows[j]) > 0 and charges[names[j]] for j in present):
+        raise ValueError(f"{state.name}: live ion insertion at zero ionic strength is singular")
+    if not present or not sum(value(term) for term in flows.values()) > 0:
         raise ValueError(f"{state.name}: energy=True inlet requires positive total flow")
-    if zero_ions and live_ions:
+    if zero_ions and live_ions and not zero_support:
         raise ValueError(
             f"{state.name}: structurally zero ion(s) {sorted(zero_ions)} with live ion(s) {sorted(live_ions)} "
             f"fail Engine derivatives; {_G1}"
@@ -265,6 +272,7 @@ def _inlet_enthalpy(
         counter_ion=counter_ion if counter_ion in present else None,
         derivatives=derivatives,
         _allow_uneliminated_charge=True,
+        ion_floor=None if zero_support else EpcsaftBlockData.CONFIG["ion_floor"],
         outputs={("molar_enthalpy", None): None},
         **extra,
     )
@@ -330,7 +338,7 @@ def _reactive_liquid_inlet_enthalpy(
             val_j = float(value(term))
             if not math.isfinite(val_j) or val_j < 0.0:
                 raise ValueError(f"{state.name}: species {j} flow must be finite and nonnegative, got {val_j:g} mol/s")
-            if val_j == 0.0 and live_j:
+            if val_j == 0.0 and live_j and not supports_zero_weight_properties():
                 raise ValueError(f"{state.name}: present free species {j} is initialized at 0; {_G1}")
             raw_flows.append(term)
         else:
@@ -405,7 +413,7 @@ def _reactive_liquid_inlet_enthalpy(
         if any(True for _ in identify_variables(expr, include_fixed=False)):
             raise ValueError(
                 f"{state.name}: single-phase reactive inlet {label} must be fixed "
-                "(Engine 0.2.2 ASL equilibrium records require two non-vanishing fluid phases or a present solid)"
+                "(a single reactive liquid without solids has no ASL equilibrium record)"
             )
 
     t_val = float(value(t_expr))
@@ -475,7 +483,7 @@ def close_stage_energy_balances(
     counter_ion: str | None,
     options: Mapping[str, Any],
 ) -> None:
-    """Close ``Σ H_in + heat_duty == system_enthalpy`` on every stage using one ``SystemEnthalpy`` basis."""
+    """Close one balance per stage on the Engine reference, using explicit outlet terms for reactive LL."""
     inlet_derivatives = options.get("derivatives", "exact")
     inlet_charge_tol = options.get("charge_tolerance")
     declared = {p.name: p for p in admit_energy_phases(problem)}
@@ -493,13 +501,13 @@ def close_stage_energy_balances(
             )
 
     reactive = bool(problem.reactions)
-    liq_stream = next((s for s, eng in native_phase.items() if declared[eng].kind == "liquid" and reactive), None)
     vap_stream = next((s for s, eng in native_phase.items() if declared[eng].kind == "vapor" and reactive), None)
 
-    liq_outlet_stage: dict[tuple[Any, int], Any] = {}
-    if reactive and liq_stream is not None:
-        for (t, e), st_map in states_by_stage.items():
-            liq_outlet_stage[t, id(st_map[liq_stream][1])] = e
+    liq_outlet_stage = {
+        (t, s, id(outlet)): stages[t, e]
+        for (t, e), st_map in states_by_stage.items()
+        for s, (_, outlet, _) in st_map.items() if reactive and s != vap_stream
+    }
 
     vapor_enthalpy_cache: dict[int, Any] = {}
 
@@ -543,17 +551,20 @@ def close_stage_energy_balances(
                 if phase_decl.kind == "vapor":
                     inflow.append(eval_vapor(stage, f"{s}_{kind}_enthalpy", s, st))
                 elif reactive:
-                    upstream_e = liq_outlet_stage.get((t, id(st))) if kind == "inlet" else None
-                    if upstream_e is not None:
+                    prev_stage = liq_outlet_stage.get((t, s, id(st))) if kind == "inlet" else None
+                    if prev_stage is not None and vap_stream is None:
+                        inflow.append(prev_stage.phase_enthalpy[s])
+                    elif prev_stage is not None:
                         for j in names:
                             if j not in st.component_list:
                                 continue
                             term = to_molar_flow(st.get_material_flow_terms(phases[s], j), j, molar_masses)
-                            if value(term) == 0 and any(True for _ in identify_variables(term, include_fixed=False)):
+                            if value(term) == 0 and not supports_zero_weight_properties() and any(
+                                True for _ in identify_variables(term, include_fixed=False)
+                            ):
                                 raise ValueError(f"{st.name}: present free species {j} is initialized at 0; {_G1}")
                         assert vap_stream is not None
-                        prev_stage = stages[t, upstream_e]
-                        prev_vap_out = states_by_stage[t, upstream_e][vap_stream][1]
+                        prev_vap_out = states_by_stage[prev_stage.index()][vap_stream][1]
                         h_prev_vap = eval_vapor(
                             prev_stage, f"{vap_stream}_outlet_enthalpy", vap_stream, prev_vap_out
                         )
@@ -598,7 +609,9 @@ def close_stage_energy_balances(
                     )
         stage.heat_duty = Var(units=u.W, initialize=0.0, doc="Heat added to the stage")
         stage.heat_duty.fix(0.0)
-        stage.energy_balance = Constraint(expr=sum(inflow) + stage.heat_duty == stage.system_enthalpy)
+        phase_h = stage.component("phase_enthalpy")
+        outflow = sum(phase_h.values()) if phase_h is not None else stage.system_enthalpy
+        stage.energy_balance = Constraint(expr=sum(inflow) + stage.heat_duty == outflow)
         n_stage = math.fsum(float(value(w)) for w in stage.equilibrium._composition.weights.values())
         rt_stage = n_stage * GAS_CONSTANT_J_PER_MOL_K * float(value(stage.equilibrium._state[0]))
         enthalpy = max(*(abs(float(value(term))) for term in (*inflow, stage.system_enthalpy)), rt_stage)
@@ -607,3 +620,6 @@ def close_stage_energy_balances(
         iscale.constraint_scaling_transform(stage.energy_balance, scale)
         iscale.set_scaling_factor(stage.energy_balance, 1.0)
         _transform_output_row(stage.equilibrium, ("system_enthalpy", None), scale)
+        if phase_h is not None:
+            for phase in native_phase.values():
+                _transform_output_row(stage.equilibrium, ("phase_enthalpy", phase), scale)

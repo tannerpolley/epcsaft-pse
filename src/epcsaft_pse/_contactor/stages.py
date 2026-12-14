@@ -21,13 +21,14 @@ from ..block import EpcsaftBlockData
 from ..equilibrium import AMOUNT_RTOL, EquilibriumRows, OutputKey
 from .energy import (
     close_stage_energy_balances,
+    energy_outputs,
     free_stage_temperature,
     precheck_energy_inlets,
-    system_enthalpy_output,
 )
 from .flows import from_molar_amount, stage_flows, to_molar_flow
 from .imposed_rows import Pair
 from .solids import audit_solid, select_solid, verify_anchor
+from .streams import fluid_phases
 
 if TYPE_CHECKING:
 
@@ -132,6 +133,15 @@ class _StageEquilibriumData(EpcsaftBlockData):
                 check.update(status="failed", message=str(error))
             comparisons[pair] = check
         result["conserved_outlets"] = comparisons
+        stage = self.parent_block()
+        if stage.component("phase_enthalpy") is not None:
+            enthalpies = [value(h) for h in stage.phase_enthalpy.values()]
+            total = sum(enthalpies)
+            system = value(stage.system_enthalpy)
+            result["enthalpy"] = {
+                "phase_sum_error_W": total - system,
+                "status": "same" if abs(total - system) <= 1e-12 * max(abs(system), sum(map(abs, enthalpies))) else "different",
+            }
         if self.config.solids:
             result["solid"] = audit_solid(self)
         return result
@@ -208,12 +218,14 @@ def assemble_stages(
         (t, e): {s: _get_state_blocks(unit, t, e, s) for s in streams} for t, e in stage_order
     }
     if energy:
+        liquids = {ph.name for ph in fluid_phases(problem) if ph.kind == "liquid"}
         precheck_energy_inlets(
             stage_order,
             states_by_stage,
             phases=phases,
             names=names,
             molar_masses=molar_masses,
+            reactive_liquids=[s for s in streams if problem.reactions and native_phase[s] in liquids],
         )
     stage_pressure_exprs: dict[tuple[Any, Any], Any] = {}
     upstream_p_expr: dict[Any, Any] = {}
@@ -269,12 +281,12 @@ def assemble_stages(
                 _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
 
         feed, outlets = stage_flows(states, phases, names, molar_masses)
-        energy_outputs = system_enthalpy_output(stage) if energy else {}
+        thermal = energy_outputs(stage, problem, native_phase) if energy else {}
         imposed_map = {(native_phase[s], j): outlets[s, j] for s, j in imposed}
         direct_outputs = (
-            energy_outputs
+            thermal
             if molar_masses is not None
-            else {("phase_comp_amount", pair): var for pair, var in imposed_map.items()} | energy_outputs
+            else {("phase_comp_amount", pair): var for pair, var in imposed_map.items()} | thermal
         )
         with verify_anchor(stage):
             stage.equilibrium = _StageEquilibrium(
