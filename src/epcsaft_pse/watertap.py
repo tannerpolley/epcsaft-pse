@@ -130,18 +130,28 @@ class NanofiltrationAdapter:
         self.states.append(state)
 
     def _fixed_inlet(self) -> Any:
-        inlet = self.unit.feed_side.properties_in[self.unit.flowsheet().time.first()]
-        if not inlet.temperature.fixed:
-            raise ActivityReferenceError(
-                f"{self.unit.name}: the Engine permittivity is value-only and needs a fixed inlet temperature."
-            )
-        return inlet
+        inlets = [self.unit.feed_side.properties_in[t] for t in self.unit.flowsheet().time]
+        for inlet in inlets:
+            if not inlet.temperature.fixed:
+                raise ActivityReferenceError(
+                    f"{self.unit.name}: the Engine permittivity is value-only and needs a fixed inlet temperature."
+                )
+        first = inlets[0]
+        base = value(first.temperature)
+        for inlet in inlets[1:]:
+            temperature = value(inlet.temperature)
+            if abs(temperature - base) > 1e-12 * max(abs(temperature), abs(base), 1.0):
+                raise ActivityReferenceError(
+                    f"{self.unit.name}: inlet temperatures ({base} K, {temperature} K) differ across time points "
+                    f"for shared value-only permittivity."
+                )
+        return first
 
     def _check_permittivity(self) -> None:
         temperature = value(self._fixed_inlet().temperature)
         assert self.permittivity is not None
         frozen = self.permittivity["temperature"]
-        if abs(temperature - frozen) > 1e-12 * abs(temperature):
+        if abs(temperature - frozen) > 1e-12 * max(abs(temperature), abs(frozen), 1.0):
             raise ActivityReferenceError(
                 f"{self.unit.name}: inlet temperature {temperature} K differs from the permittivity "
                 f"reference {frozen} K. Call refresh_activity_references()."

@@ -246,6 +246,47 @@ def test_value_only_permittivity_guards_inlet_temperature() -> None:
     adapter.detach()
     check_activity_reference(m)
 
+    # Two-point flowsheet: every time point's inlet temperature must be fixed and consistent.
+    m2 = p.ConcreteModel()
+    m2.fs = FlowsheetBlock(dynamic=False, time_set=[0, 1])
+    m2.fs.properties = MCASParameterBlock(
+        solute_list=list(IONS),
+        diffusivity_data={("Liq", "Li_+"): 1.03e-9, ("Liq", "Na_+"): 1.33e-9, ("Liq", "Cl_-"): 2.03e-9},
+        mw_data=MW,
+        stokes_radius_data={"Li_+": 2.38e-10, "Na_+": 1.84e-10, "Cl_-": 1.21e-10},
+        charge={"Li_+": 1, "Na_+": 1, "Cl_-": -1},
+        activity_coefficient_model=ActivityCoefficientModel.davies,
+        density_calculation=DensityCalculation.constant,
+    )
+    m2.fs.unit = u2 = NanofiltrationDSPMDE0D(property_package=m2.fs.properties)
+    for t in (0, 1):
+        for ion, flow in {"Li_+": 0.05, "Na_+": 0.3, "Cl_-": 0.35, "H2O": 1 / MW["H2O"]}.items():
+            u2.inlet.flow_mol_phase_comp[t, "Liq", ion].fix(flow)
+        u2.inlet.temperature[t].fix(298.15)
+        u2.inlet.pressure[t].fix(4e5)
+    u2.radius_pore.fix(0.5e-9)
+    u2.membrane_thickness_effective.fix(1.33e-6)
+    u2.membrane_charge_density.fix(-27)
+    u2.dielectric_constant_pore.fix(41.3)
+    adapter2 = adapt_nanofiltration_dspmde(u2, model=model, species=SPECIES, counter_ion="Cl_-", permittivity=True)
+    d2 = m2.fs.properties.dielectric_constant
+    assert p.value(d2) == pytest.approx(78.4104, abs=5e-5)
+    u2.inlet.temperature[1].fix(308.15)
+    with pytest.raises(ActivityReferenceError, match="differ across time points"):
+        check_activity_reference(m2)
+    with pytest.raises(ActivityReferenceError, match="differ across time points"):
+        refresh_activity_references(m2)
+    assert p.value(d2) == pytest.approx(78.4104, abs=5e-5)
+    u2.inlet.temperature[1].unfix()
+    with pytest.raises(ActivityReferenceError, match="fixed inlet temperature"):
+        check_activity_reference(m2)
+    u2.inlet.temperature[0].fix(308.15)
+    u2.inlet.temperature[1].fix(308.15)
+    refresh_activity_references(m2)
+    check_activity_reference(m2)
+    assert p.value(d2) == pytest.approx(74.8736, abs=5e-5)
+    adapter2.detach()
+
 
 def test_permittivity_and_detach_restore_davies() -> None:
     baseline = build_nf()
