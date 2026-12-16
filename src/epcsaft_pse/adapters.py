@@ -18,6 +18,7 @@ def adapt_mcas(
     model: Mixture,
     species: Mapping[str, str],
     counter_ion: str | None = None,
+    solvent: str | None = None,
     composition: str | None = None,
     temperature: Any = None,
     pressure: Any = None,
@@ -28,6 +29,7 @@ def adapt_mcas(
     Composition defaults to MCAS's material-flow basis. Select
     `conc_mass_phase_comp` to use MCAS mass concentrations. Name the
     counter-ion for charged records. Make up charge on the MCAS state.
+    By default, use the sole MCAS solvent if it is mapped in `species`.
     `temperature` and `pressure` replace the state's own, e.g. with a fixed unit
     inlet temperature for an activity reference on a state whose own is free.
     """
@@ -51,6 +53,11 @@ def adapt_mcas(
                 f"{component} is {charges[component]:g}"
             )
 
+    if solvent is None and len(state.params.solvent_set) == 1:
+        candidate = next(iter(state.params.solvent_set))
+        if candidate in species:
+            solvent = candidate
+
     return EpcsaftBlock(
         model=model,
         state={
@@ -61,6 +68,7 @@ def adapt_mcas(
         index=("Liq",),
         species=species,
         counter_ion=counter_ion,
+        solvent=solvent,
         molar_masses=state.params.mw_comp,
         **options,
     )

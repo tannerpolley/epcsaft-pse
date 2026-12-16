@@ -33,6 +33,7 @@ MW = {"H2O": MODEL.parameters.molar_masses[0], "Li_+": 0.006941, "Na_+": 0.02298
 DATA = Path(prommis_ix.__file__).parent / "data"
 MOLALITY = {"Li_+": 0.05, "Na_+": 0.3, "Cl_-": 0.35}
 OUTPUTS: dict[tuple[str, Any], None] = {
+    ("water_activity", None): None,
     **{("activity", ion): None for ion in ("Li_+", "Na_+", "Cl_-")},
     ("ln_mean_activity_coefficient", ("Li_+", "Cl_-")): None,
     ("ln_mean_activity_coefficient", ("Na_+", "Cl_-")): None,
@@ -40,7 +41,7 @@ OUTPUTS: dict[tuple[str, Any], None] = {
 }
 
 
-def build_ix(adapt: bool) -> Any:
+def build_ix(adapt: bool, **options: Any) -> Any:
     """A Li⁺/Na⁺ cation-exchange column on S950 resin; Cl⁻ is in PrOMMiS's inert_set."""
     m = p.ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
@@ -106,7 +107,7 @@ def build_ix(adapt: bool) -> Any:
         ix.bv_50[ion].fix(bv50)
         ix.conc_comp_norm_breakthrough[ion].fix(0.99)
     if adapt:
-        adapt_ion_exchange(ix, model=MODEL, species=SPECIES, counter_ion="Cl_-", outputs=OUTPUTS)
+        adapt_ion_exchange(ix, model=MODEL, species=SPECIES, counter_ion="Cl_-", outputs=OUTPUTS, **options)
     for j in SPECIES:
         flow = p.value(inlet.flow_mol_phase_comp["Liq", j])
         m.fs.properties.set_default_scaling("flow_mol_phase_comp", 1 / flow, index=("Liq", j))
@@ -128,9 +129,14 @@ def unit_values(m: Any) -> dict[str, float]:
     }
 
 
-@pytest.fixture(scope="module")
-def solved() -> tuple[Any, Any, int, int]:
-    baseline, adapted = build_ix(False), build_ix(True)
+def test_invalid_solvent() -> None:
+    with pytest.raises(ValueError, match="neutral flowsheet species"):
+        build_ix(True, solvent="Li_+")
+
+
+@pytest.fixture(scope="module", params=[{}, {"solvent": "H2O"}], ids=["inferred", "explicit"])
+def solved(request: pytest.FixtureRequest) -> tuple[Any, Any, int, int]:
+    baseline, adapted = build_ix(False), build_ix(True, **request.param)
     dof = (degrees_of_freedom(baseline.fs.unit), degrees_of_freedom(adapted.fs.unit))
     solve(baseline)
     solve(adapted)
@@ -142,6 +148,9 @@ def test_outputs_match_raw_engine(solved: tuple[Any, Any, int, int]) -> None:
     out = {key: p.value(var) for key, var in state.epcsaft_activity.outputs.items()}
     moles = {SPECIES[k]: p.value(state.flow_mol_phase_comp["Liq", k]) for k in ("H2O", "Li_+", "Na_+")}
     moles[CL] = moles[LI] + moles[NA]  # the adapter's eliminated counter-ion; exact electroneutrality
+    x = [moles[j] / sum(moles.values()) for j in MODEL.component_ids]
+    water = MODEL.reference(298.15, 1e5, solvent_fractions=[1, 0, 0, 0])
+    assert out["water_activity", None] == pytest.approx(water.solvent_activity(x=x).solvent_activity, rel=1e-10)
     ln_a = raw_ln_activity(MODEL, 298.15, 1e5, moles)
     for ion in ("Li_+", "Na_+", "Cl_-"):
         assert out["activity", ion] == pytest.approx(math.exp(ln_a[SPECIES[ion]]), rel=1e-10, abs=0)
