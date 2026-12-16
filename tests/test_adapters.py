@@ -141,6 +141,28 @@ def test_mcas_mass_and_molar_states() -> None:
         assert row == pytest.approx(rows[0], rel=1e-10)
 
 
+@pytest.mark.parametrize("options", [{}, {"solvent": "H2O"}], ids=["inferred", "explicit"])
+def test_mcas_water_activity(options: dict[str, Any]) -> None:
+    model = mixture(BRINE, NACL)
+    m, sb = mcas_state(water_mass=model.parameters.molar_masses[0])
+    for key, x in zip(MCAS_KEYS, C1, strict=True):
+        sb.flow_mol_phase_comp["Liq", key].fix(x)
+    output = ("water_activity", None)
+    m.brine = adapt_mcas(sb, model=model, species=SPECIES, counter_ion="Cl_-", outputs={output: None}, **options)
+    m.brine.initialize()
+    water = model.reference(T, P, solvent_fractions=[1, 0, 0])
+    assert p.value(m.brine.outputs[output]) == pytest.approx(water.solvent_activity(x=C1).solvent_activity, rel=1e-10)
+
+
+def test_mcas_invalid_solvent() -> None:
+    model = mixture(BRINE, NACL)
+    m, sb = mcas_state(water_mass=model.parameters.molar_masses[0])
+    with pytest.raises(ValueError, match="neutral flowsheet species"):
+        m.brine = adapt_mcas(
+            sb, model=model, species=SPECIES, counter_ion="Cl_-", solvent="Na_+", outputs={("water_activity", None): None}
+        )
+
+
 def test_mcas_charge_mismatch() -> None:
     model = mixture(BRINE, NACL)
     m, sb = mcas_state(water_mass=model.parameters.molar_masses[0])

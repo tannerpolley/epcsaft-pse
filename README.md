@@ -215,9 +215,11 @@ not electroneutral, so passing them raises `ValueError`.
   `dielectric_constant` and `initialize`. The model then has WaterTAP's own
   constraints and values again.
 
-`adapt_ion_exchange(unit, model=..., species=..., counter_ion=..., outputs=...)`
+`adapt_ion_exchange(unit, model=..., species=..., counter_ion=..., outputs=..., solvent=None, **options)`
 (extra `prommis`, which also pins WaterTAP 1.8.0 for MCAS) binds the inlet state
-of a PrOMMiS `IonExchangeMultiComp`. It reports a_i, γ± and activity ratios on
+of a PrOMMiS `IonExchangeMultiComp`. For water activity, `adapt_mcas` infers the
+solvent when MCAS declares exactly one and it appears in `species`.
+The adapter reports a_i, γ± and activity ratios on
 `process_flow.properties_in[t].epcsaft_activity`. The isotherms stay in PrOMMiS.
 Each output row defines only its own variable, so the unit's DOF and solution
 are unchanged. Ions that do not exchange, such as Cl⁻, stay in PrOMMiS's `inert_set`.

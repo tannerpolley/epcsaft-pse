@@ -17,6 +17,8 @@ def adapt_ion_exchange(
     species: Mapping[str, str],
     counter_ion: str,
     outputs: Mapping[Any, Any],
+    solvent: str | None = None,
+    **options: Any,
 ) -> EpcsaftBlock:
     """Report Engine activities (a_i, γ±, activity ratios) on `process_flow.properties_in[t]`.
 
@@ -28,6 +30,12 @@ def adapt_ion_exchange(
         raise TypeError("unit must be a PrOMMiS IonExchangeMultiComp")
     state = unit.process_flow.properties_in[unit.flowsheet().time.first()]
     state.epcsaft_activity = adapt_mcas(
-        state, model=model, species=species, counter_ion=counter_ion, outputs=outputs
+        state,
+        model=model,
+        species=species,
+        counter_ion=counter_ion,
+        outputs=outputs,
+        solvent=solvent,
+        **options,
     )
     return state.epcsaft_activity
