@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 
+import numpy as np
 from matplotlib.axes import Axes
 from numpy.typing import ArrayLike
 
@@ -11,10 +12,12 @@ INK = "#263546"
 
 
 def parity(ax: Axes, observed: ArrayLike, start: ArrayLike, fitted: ArrayLike, quantity: str) -> None:
-    """Compare predictions in observation order with the parity line."""
-    ax.plot(observed, observed, ":", color=INK, label="Parity")
-    ax.plot(observed, start, "--o", mfc="white", color=START, label="Start")
-    ax.plot(observed, fitted, "-x", color=FIT, label="Fit")
+    """Compare discrete predictions against observations with a single parity diagonal."""
+    obs = np.asarray(observed, dtype=float)
+    lo, hi = float(obs.min()), float(obs.max())
+    ax.plot([lo, hi], [lo, hi], ":", color=INK, label="Parity")
+    ax.plot(obs, start, "o", mfc="white", color=START, label="Start")
+    ax.plot(obs, fitted, "x", color=FIT, label="Fit")
     ax.set(xlabel=f"Observed {quantity}", ylabel=f"Calculated {quantity}")
     ax.legend(frameon=False)
 

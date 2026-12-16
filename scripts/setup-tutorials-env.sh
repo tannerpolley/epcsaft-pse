@@ -35,10 +35,6 @@ site=$("$python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
 cp "$loader/"{_epcsaft_editable_loader.py,epcsaft-editable.pth} "$site/"
 # Engine reads its version via importlib.metadata at import time.
 cp -R "$loader"/epcsaft-*.dist-info "$site/"
-# mypy cannot see Meson's import hook. Mirror its source paths for static analysis.
-mkdir -p "$site/epcsaft/examples"
-ln -s "$ENGINE"/engine/src/epcsaft/* "$site/epcsaft/"
-ln -s "$ENGINE/engine/tests/cases/li-bicarbonate" "$site/epcsaft/examples/li_bicarbonate"
 EPCSAFT_SOURCE_DIR="$ENGINE" "$python" - <<'PY'
 import epcsaft.ad
 from epcsaft.regression import global_fit, profile_likelihood
