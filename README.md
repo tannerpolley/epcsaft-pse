@@ -29,6 +29,36 @@ Published Engine 0.2.2 PyPI wheels currently cover CPython 3.12–3.14 on Linux 
 with glibc 2.39 or newer (`manylinux_2_39_x86_64`). Additional wheel and Conda
 platforms enter support only after qualified candidate and release verification.
 
+## Tutorials
+
+1. [ePC-SAFT PSE capabilities](tutorials/01_epcsaft_pse_capabilities.ipynb)
+   covers property models and process solves, including the optional
+   `watertap`, `prommis` and `reaktoro` integrations.
+2. [Parameter regression](tutorials/02_parameter_regression.ipynb)
+   covers fitting parameters and assessing identifiability.
+
+Both notebooks target local Engine HEAD. The pinned 0.2.2 release lacks
+`epcsaft.ad`, `global_fit` and `profile_likelihood`. On that release, pytest
+checks the saved notebooks and expects both execution tests to fail on import.
+
+After [maintainer setup](#maintainer-setup), point `ENGINE` at an Engine checkout
+with a CPython 3.13 editable install in its own `.venv`. From the PSE root, run
+the following in a subshell to keep the tutorial environment separate from
+the pinned one. The setup script recreates `build/tutorials-venv`.
+
+```sh
+(
+  set -e
+  main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+  export ENGINE="$(realpath "${ENGINE:-$main/../epcsaft}")"
+  scripts/setup-tutorials-env.sh
+  export UV_PROJECT_ENVIRONMENT=build/tutorials-venv
+  export EPCSAFT_SOURCE_DIR="$ENGINE" IDAES_DATA="$PWD/build/idaes"
+  uv run --no-sync --with jupyterlab jupyter nbconvert --to notebook --execute --inplace tutorials/01_epcsaft_pse_capabilities.ipynb tutorials/02_parameter_regression.ipynb
+  build/tutorials-venv/bin/pytest --fail-on-skip tests/test_tutorials.py
+)
+```
+
 ## Homogeneous pressure properties
 
 Attach an EpcsaftBlock to a Pyomo model or IDAES flowsheet. Supply an Engine
