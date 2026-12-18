@@ -95,7 +95,9 @@ def main() -> BrineResult:
         },
     )
     fs.brine.initialize()
-    solution = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-12).solve(m)
+    # One binary64 ulp of the ~5.77e4 mol/m^3 brine density is ~7.28e-12 mol/m^3,
+    # so unscaled constr_viol_tol=1e-12 is below machine precision for scaled density rows.
+    solution = get_coupled_cyipopt_solver(m, tol=1e-12, constr_viol_tol=1e-10).solve(m)
     reference = mixture.reference(T, P, solvent_fractions=(1, 0, 0), ions=NACL[1:], stoichiometry=(1, 1))
     rows = []
     with (packet_root() / HAMER_WU).open(newline="") as observations:
