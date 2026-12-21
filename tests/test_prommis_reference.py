@@ -4,6 +4,7 @@ import hashlib
 import json
 import sys
 from copy import deepcopy
+from importlib.metadata import distribution
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,9 @@ CARBONATION_FIT_SHA256 = (
 ENGINE_0_2_1_ASL_SHA256 = (
     "cc0566688e71fb5faec2214dd0acfcf9885249828f19e67e835a818bcca8e585"
 )
+# Native library shared by all three SHA-256-verified 0.2.2 wheels. Index
+# installs report a RECORD digest, which varies with the installer.
+REPLAY_NATIVE_SHA256 = "047f9dd31a9d66d796696a259988d17788dc87ab6bfc85841203af8e4a3f33dc"
 INTENSIVE_KEYS = frozenset(
     {
         "T_K",
@@ -139,16 +143,17 @@ def _check_provenance(ref: dict[str, Any]) -> None:
     asl_path = asl_library()
     assert asl_path.is_file()
     origin, origin_sha256 = epcsaft.provenance()
-    wheels_022 = PIN["releases"]["0.2.2"]["wheels"]
-    is_historical_022_wheel = (
-        isinstance(origin, Path)
-        and any(row["sha256"] == origin_sha256 for row in wheels_022.values())
-    ) or (
-        origin == "installed:0.2.2"
-        and sys.platform.startswith("linux")
-        and asl_path.name == "libepcsaft_asl.so"
-    )
-    if is_historical_022_wheel:
+    wheels = PIN["releases"]["0.2.2"]["wheels"]
+    historical = any(origin_sha256 == row["sha256"] for row in wheels.values())
+    if origin == "installed:0.2.2":
+        metadata = (distribution("epcsaft").read_text("WHEEL") or "").splitlines()
+        native = asl_path.with_name("libepcsaft_native.so")
+        historical = (
+            any(f"Tag: {tag}" in metadata for row in wheels.values() for tag in row["tags"])
+            and native.is_file()
+            and hashlib.sha256(native.read_bytes()).hexdigest() == REPLAY_NATIVE_SHA256
+        )
+    if historical and getattr(epcsaft._core, "__backend__", "cpp") == "cpp":
         installed_asl_sha256 = hashlib.sha256(asl_path.read_bytes()).hexdigest()
         assert engine_022["asl_library_sha256"] == installed_asl_sha256
     assert ref["engines"]["0.2.1"]["asl_library_sha256"] == ENGINE_0_2_1_ASL_SHA256
