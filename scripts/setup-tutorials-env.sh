@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reuse the Engine's editable build while keeping the pinned project environment intact.
+# Pass a local Engine wheel or checkout, leaving the pinned environment intact.
 set -euo pipefail
 
 main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
@@ -12,32 +12,41 @@ if [[ ! -d "$default_engine" ]]; then
     default_engine="$main/../epcsaft"
 fi
 ENGINE=${1:-${ENGINE:-$default_engine}}
-loader="$ENGINE/.venv/lib/python3.13/site-packages"
-if [[ ! -f "$loader/_epcsaft_editable_loader.py" || ! -f "$loader/epcsaft-editable.pth" ]]; then
-    echo "Missing cp313 editable loader in $loader. Install the Engine in editable mode first." >&2
+ENGINE=$(realpath "$ENGINE")
+if ! "$python" -c 'import sys; sys.exit(sys.implementation.cache_tag != "cpython-313")'; then
+    echo "Expected CPython 3.13 at $python." >&2
     exit 1
 fi
-ENGINE=$(realpath "$ENGINE")
-for interpreter in "$python" "$ENGINE/.venv/bin/python"; do
-    if ! "$interpreter" -c 'import sys; sys.exit(sys.implementation.cache_tag != "cpython-313")'; then
-        echo "Expected CPython 3.13 at $interpreter." >&2
-        exit 1
-    fi
-done
+if [[ -f "$ENGINE" && "$ENGINE" == *.whl ]]; then
+    target=("$ENGINE")
+elif [[ -f "$ENGINE/engine/pyproject.toml" ]]; then
+    target=(-e "$ENGINE/engine")
+else
+    echo "Expected an Engine checkout or local wheel at $ENGINE." >&2
+    exit 1
+fi
 
 export UV_PROJECT_ENVIRONMENT=build/tutorials-venv
 base=$("$python" -c 'import sys; print(sys.base_prefix)')
 uv venv --clear --python "$base/bin/python" --system-site-packages "$UV_PROJECT_ENVIRONMENT"
 uv sync --locked
 python="$UV_PROJECT_ENVIRONMENT/bin/python"
-uv pip uninstall --python "$python" epcsaft
-site=$("$python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-cp "$loader/"{_epcsaft_editable_loader.py,epcsaft-editable.pth} "$site/"
-# Engine reads its version via importlib.metadata at import time.
-cp -R "$loader"/epcsaft-*.dist-info "$site/"
-EPCSAFT_SOURCE_DIR="$ENGINE" "$python" - <<'PY'
+uv pip install --python "$python" --no-deps --reinstall "${target[@]}"
+"$python" - "$ENGINE" <<'PYTHON'
+import sys
+from pathlib import Path
+
 import epcsaft.ad
+from epcsaft.idaes import asl_library
 from epcsaft.regression import global_fit, profile_likelihood
 
-print(epcsaft.__file__)
-PY
+target = Path(sys.argv[1])
+origin, identity = epcsaft.provenance()
+if target.is_file():
+    assert origin == target and identity
+else:
+    assert Path(epcsaft.__file__).resolve().is_relative_to(target) and origin and identity is True
+assert asl_library().is_file()
+print("epcsaft source:", epcsaft.__file__, origin, identity)
+print("ASL:", asl_library())
+PYTHON
