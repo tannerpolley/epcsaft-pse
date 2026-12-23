@@ -16,6 +16,7 @@ from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 from idaes.core import MaterialFlowBasis  # type: ignore[import-untyped]
 
+from ._contactor.circuit import SXCircuitResult, SXSection, initialize_sx_circuit
 from ._contactor.dynamics import attach_dynamics
 from ._contactor.energy import (
     _inlet_enthalpy,
@@ -50,12 +51,15 @@ from ._contactor.streams import (
 __all__ = [
     "ContactorEquilibrium",
     "Pair",
+    "SXCircuitResult",
+    "SXSection",
     "_ReactionPackage",
     "_imposed_rows",
     "_inlet_enthalpy",
     "adapt_mscontactor",
     "check_reactive_inlets",
     "check_third_phase",
+    "initialize_sx_circuit",
     "mscontactor_reactions",
 ]
 

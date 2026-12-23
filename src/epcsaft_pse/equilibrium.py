@@ -165,22 +165,12 @@ class EquilibriumRows:
             raise ValueError("Two phases require identity_component, richer in the first declared phase")
         if isinstance(identity, str):
             identity = self.keys.index(identity) if identity in self.keys else self.ids.index(identity)
+        self.identity = identity or 0
         self.minimum_gap = cfg.minimum_gap if cfg.minimum_gap is not None else (ulp(1.0) if len(self.phases) == 2 else 0.0)
         # A prebuilt record (ConservedEquilibriumParameterBlock) is shared by every state block.
         record = cfg.record if "record" in cfg else None
         if record is None:
-            record = compile_record(
-                self.model,
-                anchor,
-                cfg.continuation,
-                self.offset,
-                self.matrix,
-                [value(c) for c in self.controls],
-                identity or 0,
-                self.minimum_gap,
-                warm_start=cfg.warm_start,
-                candidate_solids=cfg.candidate_solids,
-            )
+            record = self._compile(cfg, anchor)
         self.candidate_solids = cfg.candidate_solids
         self.record = record
         self.args = (
@@ -203,6 +193,20 @@ class EquilibriumRows:
             )
             block.add_component(name, callback)
             self.functions[name] = callback
+
+    def _compile(self, cfg: Any, anchor: eq.Problem) -> str:
+        return compile_record(
+            self.model,
+            anchor,
+            cfg.continuation,
+            self.offset,
+            self.matrix,
+            [value(c) for c in self.controls],
+            self.identity,
+            self.minimum_gap,
+            warm_start=cfg.warm_start,
+            candidate_solids=cfg.candidate_solids,
+        )
 
     def problem_at_inputs(self, problem: eq.Problem) -> eq.Problem:
         amounts = feed_amounts(self.ids, self.offset, self.matrix, [value(c) for c in self.controls])
