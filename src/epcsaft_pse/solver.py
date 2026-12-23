@@ -233,6 +233,14 @@ class _CoupledPyomoCyIpoptSolver(PyomoCyIpoptSolver):  # type: ignore[misc]
         return results
 
 
+def _derivative_order(model: Any) -> str | None:
+    blocks = [block for block in model.block_data_objects(active=True) if isinstance(block, EpcsaftBlockData)]
+    orders = {block.derivatives for block in blocks}
+    if len(orders) > 1:
+        raise ValueError('Mixed EpcsaftBlock derivatives ("exact" and "first_order") on the same model')
+    return orders.pop() if orders else None
+
+
 def get_coupled_cyipopt_solver(
     model: Any,
     max_iter: int = 500,
@@ -250,12 +258,8 @@ def get_coupled_cyipopt_solver(
 ) -> Any:
     """Configure cyipopt for active EpcsaftBlocks and optional grey-box or Reaktoro blocks."""
     active_grey_boxes = _check_active_grey_boxes(model)
-    blocks = [block for block in model.block_data_objects(active=True) if isinstance(block, EpcsaftBlockData)]
-    orders = {block.derivatives for block in blocks}
-    if len(orders) > 1:
-        raise ValueError('Mixed EpcsaftBlock derivatives ("exact" and "first_order") on the same model')
-    if orders:
-        order = orders.pop()
+    order = _derivative_order(model)
+    if order is not None:
         if order == "exact":
             for block in active_grey_boxes:
                 if not _supports_hessian(block.get_external_model()):
@@ -306,6 +310,17 @@ def get_coupled_cyipopt_solver(
             for opt, val in solver_options.items():
                 solver.options[opt] = val
 
+    solver = _guard_coupled_solver(solver, limited_memory)
+    if not AmplInterface.available():
+        raise RuntimeError("Missing libpynumero_ASL. Run idaes get-extensions.")
+    # The NL writer replaces PYOMO_AMPLFUNC when writing the model. Preserve
+    # caller libraries in AMPLFUNC, which Pyomo merges back at ASL load time.
+    os.environ["AMPLFUNC"] = amplfunc_merge(os.environ, str(asl_library()))
+    return solver
+
+
+def _guard_coupled_solver(solver: Any, limited_memory: bool | None) -> Any:
+    """Apply the same derivative, bound, branch and audit guards to both IPOPT interfaces."""
     if limited_memory is not None:
         mode = "limited-memory" if limited_memory else "exact"
         if solver.options.get("hessian_approximation", "exact") != mode:
@@ -314,11 +329,6 @@ def get_coupled_cyipopt_solver(
         if solver.options.get(option, 0) != 0:
             raise ValueError(f"{option} must be zero for a coupled solve")
         solver.options[option] = zero
-    if not AmplInterface.available():
-        raise RuntimeError("Missing libpynumero_ASL. Run idaes get-extensions.")
-    # The NL writer replaces PYOMO_AMPLFUNC when writing the model. Preserve
-    # caller libraries in AMPLFUNC, which Pyomo merges back at ASL load time.
-    os.environ["AMPLFUNC"] = amplfunc_merge(os.environ, str(asl_library()))
     solve = solver.solve
 
     def checked_solve(blk: Any, *args: Any, **kwargs: Any) -> Any:
