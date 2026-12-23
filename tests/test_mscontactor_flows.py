@@ -630,6 +630,13 @@ def test_reactive_ll_mass_and_molar_closure_side_feed_and_label_invariance(
             for eng_p, s_name, p_idx in ((AQ, aq_s, aq_idx), (ORG, org_s, org_idx)):
                 st_out = getattr(unit, s_name)[0, e]
                 x = direct.phase_mole_fractions(p_idx)
+                stage = adapter.stages[0, e]
+                q = stage.Q_a if eng_p == AQ else stage.Q_o
+                rho = direct.molar_densities[p_idx]
+                assert p.value(q) == pytest.approx(direct.amounts[p_idx] / rho, rel=1e-8, abs=0)
+                assert p.value(stage.mass_density[s_name]) == pytest.approx(
+                    rho * np.dot(x, case.model.parameters.molar_masses), rel=1e-8
+                )
                 for k_idx, j in enumerate(D1):
                     expected = direct.amounts[p_idx] * x[k_idx]
                     got = _mol_flow(st_out, j, basis, mw)
