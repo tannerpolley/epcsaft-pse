@@ -36,7 +36,11 @@ def db() -> Any:
 
 @pytest.fixture(scope="module")
 def network(db: Any) -> ReactionNetwork:
-    return compile_network(db, species=SPECIES, minerals=MINERALS, inventories=CONTROLS, temperature_range=WINDOW)
+    ratios = {j: 1.0 for j in SPECIES.values() if j != WATER}
+    return compile_network(
+        db, species=SPECIES, minerals=MINERALS, inventories=CONTROLS,
+        temperature_range=WINDOW, solute_molality_ratios=ratios,
+    )
 
 
 def _ln_k(law: Any, t: float) -> float:
@@ -67,7 +71,7 @@ def test_vant_hoff_and_constant_laws() -> None:
                "MgOH+": "hydroxo", "MgOH-alt": "alternative"}
     network = compile_network(
         db, species=species, inventories=["O", "Mg", "Cl"], temperature_range=WINDOW,
-        solute_molality_ratios={"magnesium": 1, CL: 2},
+        solute_molality_ratios={"proton": 1.0, "magnesium": 1.0, CL: 2.0, "hydroxo": 1.0, "alternative": 1.0},
     )
     for t in WINDOW:
         for row in network.reactions:
@@ -138,6 +142,48 @@ def test_invalid_declarations(db: Any) -> None:
         build(minerals={})
     with pytest.raises(ReaktoroBridgeError, match="cannot represent"):
         build(minerals={"Sylvite": "sylvite"})
+    # Uncovered non-solvent solute must be refused at compile time.
+    with pytest.raises(ReaktoroBridgeError, match="solute_molality_ratios.*missing"):
+        compile_network(
+            db, species={**SALT, "K+": K}, minerals={"Halite": "halite"},
+            inventories=["O", "Na", "Cl"], temperature_range=WINDOW,
+        )
+    explicit = compile_network(
+        db, species={**SALT, "K+": K}, minerals={"Halite": "halite"},
+        inventories=["O", "Na", "Cl"], temperature_range=WINDOW,
+        solute_molality_ratios={NA: 1.0, K: 1.0, CL: 2.0},
+    )
+    assert explicit.solute_molality_ratios == {NA: 1.0, K: 1.0, CL: 2.0}
+    # Hydrate mineral default excludes solvent water from solute_molality_ratios.
+    hydrate = compile_network(
+        db, species={"H2O": WATER, "Mg+2": "magnesium-cation", "Cl-": CL},
+        minerals={"Bischofite": "bischofite"}, inventories=["O", "Mg"], temperature_range=WINDOW,
+    )
+    assert WATER not in hydrate.solute_molality_ratios
+    assert hydrate.solute_molality_ratios == {"magnesium-cation": 1.0, CL: 2.0}
+    # Solvent or non-positive explicit ratios are refused.
+    with pytest.raises(ReaktoroBridgeError, match="exclude solvent"):
+        build(solute_molality_ratios={WATER: 1.0, NA: 1.0, CL: 1.0})
+    with pytest.raises(ReaktoroBridgeError, match="finite and positive"):
+        build(solute_molality_ratios={NA: 0.0, CL: 1.0})
+    # Database mineral with V0 == 0 requires solid_molar_volumes override.
+    mg_species = {"H2O": WATER, "Mg+2": "magnesium-cation", "Cl-": CL}
+    with pytest.raises(ReaktoroBridgeError, match="MgCl2_4H2O.*solid_molar_volumes"):
+        compile_network(
+            db, species=mg_species, minerals={"MgCl2_4H2O": "mgcl2_4h2o"},
+            inventories=["O", "Mg"], temperature_range=WINDOW,
+        )
+    overridden = compile_network(
+        db, species=mg_species, minerals={"MgCl2_4H2O": "mgcl2_4h2o"},
+        inventories=["O", "Mg"], temperature_range=WINDOW,
+        solid_molar_volumes={"MgCl2_4H2O": 1.0e-4},
+    )
+    assert overridden.solids[0].molar_volume_m3_per_mol == pytest.approx(1.0e-4, rel=1e-12, abs=0)
+    assert overridden.provenance["records"]["mgcl2_4h2o"]["molar_volume_source"] == "override"
+    with pytest.raises(ReaktoroBridgeError, match="unselected minerals"):
+        build(solid_molar_volumes={"Sylvite": 37.5e-6})
+    with pytest.raises(ReaktoroBridgeError, match="non-positive"):
+        build(solid_molar_volumes={"Halite": 0.0})
 
 
 def test_supcrt_requires_primary_and_fixed_temperature() -> None:

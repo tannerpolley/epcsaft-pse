@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import version
-from math import exp, fsum, log
+from math import exp, fsum, isfinite, log
 from typing import Any
 
 import numpy as np
@@ -147,16 +147,21 @@ def compile_network(
     minerals: Mapping[str, str] = {}, primary: Sequence[str] | None = None,
     temperature_range: tuple[float, float] | None = None, temperature: float | None = None,
     pressure: float = 101325.0, solute_molality_ratios: Mapping[str, float] | None = None,
+    solid_molar_volumes: Mapping[str, float] | None = None,
     database_file: str | None = None,
 ) -> ReactionNetwork:
     """Compile Reaktoro-name → Engine-ID selections on the molality infinite-dilution basis.
 
     Primary names use Reaktoro spelling. Inventories are independent element symbols.
-    Supply database_file for custom sources whose filename Reaktoro does not retain.
+    Supply solid_molar_volumes (m³/mol, keyed by Reaktoro mineral name) when a database
+    mineral lacks a positive molar volume, and database_file for custom sources whose
+    filename Reaktoro does not retain.
     """
     rkt = require_reaktoro()
     if set(species) & set(minerals):
         raise ReaktoroBridgeError("A species cannot also be a mineral")
+    if solid_molar_volumes is not None and (extra := sorted(set(solid_molar_volumes) - set(minerals))):
+        raise ReaktoroBridgeError(f"solid_molar_volumes contains unselected minerals: {extra}")
     ids = {**species, **minerals}
     _unique(ids)
     selected = {key: _lookup(database, key) for key in ids}
@@ -230,22 +235,47 @@ def compile_network(
             "terms": {s.name(): {"coefficient": n, "params": _params(s)} for s, n in terms},
         }
         if key in minerals:
+            if solid_molar_volumes is not None and key in solid_molar_volumes:
+                molar_volume = float(solid_molar_volumes[key])
+                volume_source = "override"
+            else:
+                molar_volume = float(sp.props(_TR, pressure).V0)
+                volume_source = "database"
+            if not isfinite(molar_volume) or molar_volume <= 0:
+                raise ReaktoroBridgeError(
+                    f"Mineral {key!r} has non-positive or non-finite molar volume ({molar_volume}); "
+                    f"supply solid_molar_volumes={{{key!r}: ...}} in m³/mol"
+                )
+            records[ids[key]]["molar_volume_m3_per_mol"] = molar_volume
+            records[ids[key]]["molar_volume_source"] = volume_source
             solids.append(eq.Solid(
                 ids[key], formula=formula, amount=eq.Free(), reference=reference,
-                molar_volume_m3_per_mol=float(sp.props(_TR, pressure).V0), **law,
+                molar_volume_m3_per_mol=molar_volume, **law,
             ))
         else:
             stoich = {ids[key]: 1.0, **{j: -n for j, n in formula.items()}}
             reactions.append(eq.Reaction(stoich, name=ids[key], reference=reference, **law))
+    water_id = species[waters[0]]
+    solutes = {j for j in species.values() if j != water_id}
     if solute_molality_ratios is None:
         if not solids:
             raise ReaktoroBridgeError("Specify solute_molality_ratios when no minerals are selected")
         solute_molality_ratios = {
             j: fsum(s.formula.get(j, 0.0) for s in solids) for j in species.values()
-            if any(j in s.formula for s in solids)
+            if j != water_id and any(j in s.formula for s in solids)
         }
+    if water_id in solute_molality_ratios:
+        raise ReaktoroBridgeError(f"solute_molality_ratios must exclude solvent {water_id!r}")
+    if extra := sorted(set(solute_molality_ratios) - solutes):
+        raise ReaktoroBridgeError(f"solute_molality_ratios contains unselected species: {extra}")
+    if missing := sorted(solutes - set(solute_molality_ratios)):
+        raise ReaktoroBridgeError(
+            f"Specify solute_molality_ratios covering all non-solvent species; missing {missing}"
+        )
+    if bad := [j for j, ratio in solute_molality_ratios.items() if not isfinite(ratio) or ratio <= 0]:
+        raise ReaktoroBridgeError(f"solute_molality_ratios must be finite and positive; invalid {bad}")
     provenance = {
-        **source, "water": species[waters[0]], "fixed_temperature": fixed,
+        **source, "water": water_id, "fixed_temperature": fixed,
         "primary": tuple(primary), "species": dict(species), "records": records,
     }
     return ReactionNetwork(tuple(reactions), tuple(solids), projection, controls, matrix,

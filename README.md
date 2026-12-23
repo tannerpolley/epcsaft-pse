@@ -731,9 +731,13 @@ Pass `**config` to `ConservedEquilibriumParameterBlock`. Candidate solids
 require Engine v10. The polynomial path uses the declared temperature range
 in kelvin and the database reference pressure. For absolute Gibbs models such
 as SUPCRT, supply explicit `primary` names and a fixed `temperature` in kelvin.
-Provide `solute_molality_ratios` without minerals and `database_file` for
-custom database provenance. Inspect `network.provenance` for source parameters,
-versions, reference conditions and conversion details.
+Default `solute_molality_ratios` sum the non-solvent mineral formulas; supply
+explicit `solute_molality_ratios` whenever any selected non-solvent species is
+not covered by a mineral (or no minerals are selected). Supply
+`solid_molar_volumes` (m³/mol, keyed by Reaktoro mineral name) for database
+minerals without a positive `V0`, and `database_file` for custom database
+provenance. Inspect `network.provenance` for source parameters, versions,
+reference conditions and conversion details.
 
 ## Coupled cyipopt solves
 
