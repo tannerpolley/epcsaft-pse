@@ -7,7 +7,6 @@ with chloride equal to sodium. It omits the Ca²⁺, HCO₃⁻ and HCl traces.
 The dimensionless objective weights are illustrative and carry no real-plant claim.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from math import fsum
 from typing import Any
@@ -15,12 +14,21 @@ from typing import Any
 import epcsaft as engine
 import idaes.core.util.scaling as iscale  # type: ignore[import-untyped]
 import pyomo.environ as p  # type: ignore[import-untyped]
-from reaktoro_pse.reaktoro_block import ReaktoroBlock  # type: ignore[import-untyped]
 
 from epcsaft_pse import EpcsaftBlock, get_coupled_cyipopt_solver
 from epcsaft_pse.examples._salt_inputs import packet_root
+from epcsaft_pse.reaktoro import (
+    Balance,
+    aqueous_phase,
+    charge_balance,
+    closure,
+    initialize_coupled,
+    species_map,
+    stream_amounts,
+)
 
 FEED = {"H2O": 55.508, "Na": 1.0, "Cl": 1.0, "Ca": 0.004, "HCO3": 0.008}  # mol/s
+NAMES = {"H2O": "H2O", "Na": "Na+", "Cl": "Cl-", "Ca": "Ca+2", "HCO3": "HCO3-"}
 NACL = ("water", "sodium-cation", "chloride-anion")
 CALCITE = ("scalingTendency", "Calcite")
 PH = ("pH", None)
@@ -30,6 +38,8 @@ FLOW = u.mol / u.s
 
 def _chemistry_model(recovery: float, dose: float) -> Any:
     """Construct a fresh Pitzer property model at the specified starting inputs."""
+    from reaktoro_pse.reaktoro_block import ReaktoroBlock  # type: ignore[import-untyped]
+
     m = p.ConcreteModel()
     m.temperature = p.Var(initialize=298.15, units=u.K)
     m.pressure = p.Var(initialize=1e5, units=u.Pa)
@@ -42,11 +52,7 @@ def _chemistry_model(recovery: float, dose: float) -> Any:
     m.chemistry = ReaktoroBlock(
         database="PhreeqcDatabase",
         database_file="pitzer.dat",
-        aqueous_phase={
-            "composition": m.concentrate,
-            "convert_to_rkt_species": True,
-            "activity_model": "ActivityModelPitzer",
-        },
+        aqueous_phase=aqueous_phase(m, stream_amounts(m.concentrate, NAMES)),
         system_state={"temperature": m.temperature, "pressure": m.pressure, "pH": m.feed_pH},
         chemistry_modifier={"HCl": m.acid},
         build_speciation_block=True,
@@ -68,12 +74,14 @@ def _coupled_model(recovery: float, derivatives: str) -> Any:
         return m.concentrate[species] + m.product[species] == FEED[species] * FLOW
 
     mixture = engine.Mixture(engine.Parameters.from_packets(packet_root(), [("held-2014-strategy2/2", NACL)]))
+    database = m.chemistry.rkt_state.database
+    m.mapping = species_map(database, mixture, dict(zip(("H2O", "Na+", "Cl-"), NACL, strict=True)))
     m.osmotic_pressure_constant_volume = p.Var(initialize=80, units=u.bar)
     m.brine = EpcsaftBlock(
         model=mixture,
         state={"temperature": m.temperature, "pressure": m.pressure},
         composition=m.concentrate,
-        species={"H2O": NACL[0], "Na": NACL[1], "Cl": NACL[2]},
+        species={j: m.mapping.engine[key] for j, key in NAMES.items() if key in m.mapping.engine},
         solvent="H2O",
         counter_ion="Cl",
         derivatives=derivatives,
@@ -90,23 +98,9 @@ def _coupled_model(recovery: float, derivatives: str) -> Any:
         iscale.constraint_scaling_transform(m.split[species], 1 / amount)
     iscale.set_scaling_factor(m.recovery, 1)
     iscale.set_scaling_factor(m.acid, 1e3)
-    m.brine.initialize()
-    m.chemistry.initialize()
+    initialize_coupled(m.brine, m.chemistry)
     m.chemistry.outputs[CALCITE].setub(1)
     return m
-
-
-@dataclass(frozen=True)
-class Balance:
-    """Signed inlet minus outlet (net charge for a phase), and its S8 scale."""
-
-    residual_mol_s: float
-    scale_mol_s: float
-
-
-def _charge(terms: Iterable[float]) -> Balance:
-    charged_flows = tuple(terms)
-    return Balance(fsum(charged_flows), fsum(map(abs, charged_flows)))
 
 
 @dataclass
@@ -138,24 +132,9 @@ def main(initial_recovery: float = 0.3, derivatives: str = "exact") -> HybridBri
     acid = p.value(m.acid)
     # Reaktoro reconstructs the fixed-pH analysis before adding HCl. Only
     # the second equilibrium is closed to all elements (including dosed H, Cl).
-    undosed = m.chemistry.speciation_block.rkt_state.state.props()
-    dosed = m.chemistry.rkt_state.state
-    nominal = {
-        "H": 2 * concentrate["H2O"] + concentrate["HCO3"],
-        "O": concentrate["H2O"] + 3 * concentrate["HCO3"],
-        "C": concentrate["HCO3"],
-        "Na": concentrate["Na"],
-        "Cl": concentrate["Cl"],
-        "Ca": concentrate["Ca"],
-    }
-    dosing: dict[str, Balance] = {}
-    adjustments: dict[str, float] = {}
-    for element, analytical_amount in nominal.items():
-        speciated = float(undosed.elementAmount(element))
-        adjustments[element] = speciated - analytical_amount
-        inlet = speciated + (acid if element in ("H", "Cl") else 0.0)
-        dosing[element] = Balance(inlet - float(dosed.props().elementAmount(element)), inlet)
-    charges = {"Na": 1, "Cl": -1, "Ca": 2, "HCO3": -1}
+    balances = closure(m.chemistry, concentrate, names=NAMES, modifiers={"HCl": acid}, water=m.mapping.water)
+    database = m.chemistry.rkt_state.database
+    charges = {j: database.species().getWithName(key).charge() for j, key in NAMES.items()}
     return HybridBrineResult(
         termination=str(solution.solver.termination_condition),
         hessian_approximation=solver.options.get("hessian_approximation", "exact"),
@@ -169,15 +148,13 @@ def main(initial_recovery: float = 0.3, derivatives: str = "exact") -> HybridBri
         split_balances={
             s: Balance(fsum((amount, -concentrate[s], -product[s])), amount) for s, amount in FEED.items()
         },
-        dosing_balances=dosing,
+        dosing_balances=balances["elements"],
         phase_charges={
-            "product": _charge(z * product[s] for s, z in charges.items()),
-            "concentrate": _charge(z * concentrate[s] for s, z in charges.items()),
-            "dosed_aqueous": _charge(
-                sp.charge() * float(dosed.speciesAmount(sp.name())) for sp in dosed.system().species()
-            ),
+            "product": charge_balance(z * product[s] for s, z in charges.items()),
+            "concentrate": charge_balance(z * concentrate[s] for s, z in charges.items()),
+            "dosed_aqueous": balances["charge"],
         },
-        speciation_adjustment_mol_s=adjustments,
+        speciation_adjustment_mol_s=balances["speciation_adjustment"],
     )
 
 

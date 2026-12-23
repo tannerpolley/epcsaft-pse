@@ -30,6 +30,7 @@ def check_absent_extras(*, require_all_absent: bool = False, quiet: bool = False
     from pyomo.environ import ConcreteModel  # type: ignore[import-untyped]
 
     import epcsaft_pse
+    import epcsaft_pse.reaktoro
 
     checks: tuple[tuple[str, str, str, Callable[[], object]], ...] = (
         (
@@ -53,6 +54,12 @@ def check_absent_extras(*, require_all_absent: bool = False, quiet: bool = False
             "reaktoro",
             "get_coupled_cyipopt_solver",
             lambda: epcsaft_pse.get_coupled_cyipopt_solver(ConcreteModel(), reaktoro=True),
+        ),
+        (
+            "reaktoro",
+            "reaktoro",
+            "species_map",
+            lambda: epcsaft_pse.reaktoro.species_map(None, None, {}),  # type: ignore[arg-type]
         ),
     )
     for module_name, extra_name, label, call in checks:
@@ -85,6 +92,9 @@ def watertap() -> None:
 
 
 def reaktoro() -> None:
+    import epcsaft_pse.reaktoro as bridge
+
+    assert callable(bridge.compile_network)
     assert importlib.util.find_spec("reaktoro_pse") is not None, "reaktoro_pse did not install"
     assert importlib.util.find_spec("watertap") is None, "watertap is unexpectedly installed"
     assert importlib.util.find_spec("prommis") is None, "prommis is unexpectedly installed"
