@@ -539,7 +539,7 @@ def test_pre_and_post_solve_guards_on_engine_only_path() -> None:
     m_enth.fs.st.initialize()
     m_enth.bad_q = p.Var(initialize=0.0, units=u.W)
     m_enth.bad = p.Constraint(expr=m_enth.bad_q == st.enth_flow)
-    with pytest.raises(EnthalpyBasisError, match="bad consumes the system enthalpy"):
+    with pytest.raises(EnthalpyBasisError, match="bad consumes the system-total enth_flow"):
         get_coupled_cyipopt_solver(m_enth).solve(m_enth)
 
 

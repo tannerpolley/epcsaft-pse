@@ -367,6 +367,17 @@ The pinned IDAES phase-routing build (tannerpolley/idaes-pse `ebea0f54`) adds
 phase-equilibrium control volume and an ideal `phaseFlow` Separator, or the
 PrOMMiS `Precipitator` linked to an equilibrium state.
 
+### Phase enthalpy (`enthalpy="phase"`)
+
+With Engine v10 and a record that supplies calorics for every fluid and solid,
+equilibrium states expose `enth_flow_phase[p]` in W. Each fluid contributes its
+own enthalpy and each solid outlet sums the solids mapped to that IDAES phase.
+Use these terms for the outlets of a `Flash` with `phase_outlet_map`. States
+without phase equilibrium, including standard `HeatExchanger` sides, use the
+system total and its consumer restrictions. Neither mode defines molar enthalpy.
+For one liquid with free solids, set `candidate_solids=True` so absent solids
+have zero enthalpy and the equilibrium rows remain active.
+
 ## MSContactor equilibrium stages
 
 For steady stages, use two liquid–liquid or vapor–liquid streams with distinct
@@ -405,6 +416,26 @@ them, and sets and scales component-flow variables from native values in one
 sweep. For states that expose derived flow expressions, initialize their
 underlying state variables; the stage equations bind the flow expressions
 directly.
+
+For two steady liquids identified by the stream or Engine phase names
+`aqueous` and `organic`, or by the explicit `aqueous=` and `organic=` stream
+arguments, each `stages.stages[t, e]` exposes Pyomo expressions
+`molar_density[stream]` (mol/m³), `mass_density[stream]` (kg/m³),
+`Q_a` and `Q_o` (m³/s), and `settled_oa` (Q_o/Q_a). The Engine evaluates
+liquid density at the stage temperature, pressure and outlet composition.
+Mass density uses the same species molar masses as mass-flow conversion.
+If a molar stream lacks species molar masses, the volumetric expressions
+remain available. Supply `molar_masses=` in kg/mol to obtain `mass_density`.
+On Engine 0.2.2, outlets containing only some of the model's ions use a
+density record restricted to the outlet species for safe derivatives.
+This requires parameters loaded from a retained source.
+
+After solving, inspect `stages.audit()[t, e]["settling"]` for both mass
+densities and the ordering status. Call `stages.require_light_organic()`
+to raise a stage-specific error if organic density equals or exceeds aqueous
+density. The guard also raises if settling is unavailable or evaluation
+failed. The audit records these states as `unavailable` or `failed` with
+a diagnostic message when settling was attached. This check leaves the solved phase identities and flows intact.
 
 Stream names identify Engine phases unless mapped by `engine_phases` (or selected
 via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
@@ -737,6 +768,8 @@ separate value and first-order ASL readers while the exact Lagrangian Hessian is
 evaluated at the current point only when requested (`CyIpoptNLP` probes Jacobian
 and Hessian sparsity once at initialization). Non-equilibrium, first-order and
 grey-box models retain `PyomoNLP` and `PyomoNLPWithGreyBoxBlocks`.
+`ConservedEquilibriumParameterBlock` flowsheets use the same split ASL readers
+and exact Hessians through `get_coupled_cyipopt_solver(m)`.
 
 ## Runnable examples
 

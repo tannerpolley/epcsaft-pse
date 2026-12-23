@@ -14,6 +14,7 @@ from typing import Any
 
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
+from idaes.core import MaterialFlowBasis  # type: ignore[import-untyped]
 
 from ._contactor.dynamics import attach_dynamics
 from ._contactor.energy import (
@@ -135,7 +136,19 @@ def adapt_mscontactor(
         engine_phases=engine_phases,
         pressure=pressure,
     )
-    resolved_masses = resolve_molar_masses(unit, stream_pair, model, names, molar_masses)
+    settling_streams = None
+    if volume is None and all(ph.kind == "liquid" for ph in declared_phases):
+        if aqueous is not None or organic is not None:
+            settling_streams = stream_pair
+        elif set(stream_pair) == {"aqueous", "organic"}:
+            settling_streams = ("aqueous", "organic")
+        elif set(native_phase.values()) == {"aqueous", "organic"}:
+            by_phase = {ph: s for s, ph in native_phase.items()}
+            settling_streams = (by_phase["aqueous"], by_phase["organic"])
+    physical_masses = resolve_molar_masses(
+        unit, stream_pair, model, names, molar_masses, settling=settling_streams is not None
+    )
+    resolved_masses = physical_masses if unit.flow_basis == MaterialFlowBasis.mass else None
     if volume is not None:
         if problem.reactions and resolved_masses is not None:
             mscontactor_reactions(
@@ -174,6 +187,8 @@ def adapt_mscontactor(
             names=names,
             phases=phases,
             molar_masses=resolved_masses,
+            settling_streams=settling_streams,
+            physical_masses=physical_masses,
             imposed=imposed,
             temperature=temperature,
             pressure=pressure,

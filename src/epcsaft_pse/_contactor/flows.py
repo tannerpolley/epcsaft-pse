@@ -107,8 +107,10 @@ def resolve_molar_masses(
     model: Mixture,
     names: Mapping[str, str],
     supplied: Mapping[str, Any] | None = None,
+    *,
+    settling: bool,
 ) -> dict[str, float] | None:
-    """Return flowsheet component molar masses (kg/mol) for mass-flow stages, or None for molar stages."""
+    """Resolve kg/mol for mass conversion or liquid settling."""
     stream_masses: dict[str, float] = {}
     for s in streams:
         states = getattr(unit, s)
@@ -124,10 +126,10 @@ def resolve_molar_masses(
                     )
                 stream_masses[j] = mw
     is_mass = unit.flow_basis == MaterialFlowBasis.mass
-    if not is_mass and supplied is None:
+    if not is_mass and not settling and supplied is None:
         return None
     masses = component_molar_masses(model, names, supplied, stream_masses=stream_masses, required=is_mass)
-    return masses if is_mass else None
+    return masses if is_mass or settling else None
 
 
 def to_molar_flow(term: Any, j: str, molar_masses: Mapping[str, float] | None = None) -> Any:
