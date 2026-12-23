@@ -765,9 +765,6 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
         ],
     )
 
-    # Pyomo holds weak parent links. Keep each flowsheet alive through adapter admission.
-    models = []
-
     def make_nacl_unit(
         *,
         flow_basis: Any = MaterialFlowBasis.mass,
@@ -800,7 +797,6 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
                 },
             },
         )
-        models.append(m)
         return m.fs.unit
 
     with pytest.raises(ValueError, match="Missing molar mass for sodium-cation"):

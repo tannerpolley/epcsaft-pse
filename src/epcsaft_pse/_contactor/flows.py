@@ -128,7 +128,7 @@ def resolve_molar_masses(
     is_mass = unit.flow_basis == MaterialFlowBasis.mass
     if not is_mass and not settling and supplied is None:
         return None
-    masses = component_molar_masses(model, names, supplied, stream_masses=stream_masses, required=is_mass or settling)
+    masses = component_molar_masses(model, names, supplied, stream_masses=stream_masses, required=is_mass)
     return masses if is_mass or settling else None
 
 

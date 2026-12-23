@@ -7,7 +7,7 @@ from math import isclose
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from epcsaft import Mixture
+from epcsaft import Mixture, Parameters
 from epcsaft import equilibrium as eq
 from idaes.core import FlowDirection, ProcessBlock, declare_process_block_class  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
@@ -17,6 +17,7 @@ from pyomo.environ import Block, Constraint, Expression, value  # type: ignore[i
 from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
+from .._capabilities import supports_zero_weight_properties
 from ..block import EpcsaftBlock, EpcsaftBlockData
 from ..equilibrium import AMOUNT_RTOL, EquilibriumRows, OutputKey
 from .energy import (
@@ -155,28 +156,54 @@ def _add_settling(
     """Evaluate both liquid roots at outlet compositions without adding solver rows."""
     cfg = stage.equilibrium.config
     stage.molar_density = Expression(streams)
-    stage.mass_density = Expression(streams)
+    stage._missing_masses = sorted(cfg.species.keys() - masses.keys())
+    if not stage._missing_masses:
+        stage.mass_density = Expression(streams)
+    charges = dict(zip(cfg.model.component_ids, cfg.model.parameters.charge_numbers, strict=True))
+    ions = {j for j, native in cfg.species.items() if charges[native]}
     for s, label in zip(streams, ("a", "o"), strict=True):
         flows = {
             j: to_molar_flow(port, j, cfg.outlet_molar_masses)
             for (stream, j), port in outlets.items() if stream == s
         }
+        model, species, ion = cfg.model, cfg.species, cfg.counter_ion
+        present = ions.intersection(flows)
+        if present and ion not in present:
+            ion = next(j for j in flows if j in present)
+        if present and present != ions and not supports_zero_weight_properties():
+            # Older ASL differentiates with respect to absent ions even at fixed zero.
+            # Restrict the density record to this outlet's declared support.
+            source = getattr(model.parameters, "_source", None)
+            if source is None:
+                raise ValueError(f"{s}: partial-ion settling derivatives require retained Engine parameters")
+            species = {j: species[j] for j in flows}
+            support = tuple(j for j in model.component_ids if j in species.values())
+            model = Mixture(Parameters.from_mapping(source[0], components=support))
         prop = EpcsaftBlock(
-            model=cfg.model, state=cfg.state, species=cfg.species, phase="liquid",
-            composition={j: flows.get(j, 0 * u.mol / u.s) for j in cfg.species},
-            counter_ion=cfg.counter_ion, ion_floor=None, derivatives=cfg.derivatives, outputs={},
+            model=model, state=cfg.state, species=species, phase="liquid",
+            composition={j: flows.get(j, 0 * u.mol / u.s) for j in species},
+            counter_ion=ion, ion_floor=None, derivatives=cfg.derivatives, outputs={},
         )
         stage.add_component("liquid_" + label, prop)
         stage.molar_density[s] = prop._property("density", None) * u.mol / u.m**3
         total = sum(flows.values())
-        mass = sum(rate * masses[j] for j, rate in flows.items()) * u.kg / u.mol
-        stage.mass_density[s] = stage.molar_density[s] * mass / total
+        if not stage._missing_masses:
+            mass = sum(rate * masses[j] for j, rate in flows.items()) * u.kg / u.mol
+            stage.mass_density[s] = stage.molar_density[s] * mass / total
         stage.add_component("Q_" + label, Expression(expr=total / stage.molar_density[s]))
     stage.settled_oa = Expression(expr=stage.Q_o / stage.Q_a)
 
 
 def _settling_report(stage: Any) -> dict[str, Any]:
-    aq, org = (value(rho) for rho in stage.mass_density.values())
+    if stage._missing_masses:
+        return {
+            "status": "unavailable",
+            "message": f"Missing molar masses for {stage._missing_masses}; supply molar_masses= in kg/mol",
+        }
+    try:
+        aq, org = (value(rho) for rho in stage.mass_density.values())
+    except (ValueError, RuntimeError, ArithmeticError) as error:
+        return {"status": "failed", "message": str(error)}
     return {"status": "passed" if org < aq else "inverted", "rho_a_kg_m3": aq, "rho_o_kg_m3": org}
 
 
@@ -192,11 +219,17 @@ class ContactorEquilibrium:
 
     def require_light_organic(self) -> None:
         """Reject inverted or equal settled densities after solving."""
+        if not self.stages:
+            raise ValueError("No stages available for settling")
         for index, stage in self.stages.items():
             if stage.component("settled_oa") is None:
-                continue
+                raise ValueError(
+                    f"Settling unavailable at stage {index}: specify aqueous= and organic= for two steady liquids"
+                )
             report = _settling_report(stage)
-            if report["status"] != "passed":
+            if report["status"] in ("failed", "unavailable"):
+                raise ValueError(f"Settling {report['status']} at stage {index}: {report['message']}")
+            if report["status"] == "inverted":
                 raise ValueError(
                     f"Density inversion at stage {index}: rho_o={report['rho_o_kg_m3']} kg/m³ "
                     f">= rho_a={report['rho_a_kg_m3']} kg/m³"

@@ -4,6 +4,7 @@ import gc
 import subprocess
 import sys
 import weakref
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
+from epcsaft import Mixture, Parameters
 from epcsaft import equilibrium as eq
 from equilibrium_cases import D1, Case, T, reacting
 from idaes.core import FlowDirection, FlowsheetBlock  # type: ignore[import-untyped]
@@ -45,19 +47,20 @@ def contactor(
     *,
     predeclare: bool = False,
     scale: float = 1.0,
+    names: tuple[str, str] = (AQ, ORG),
 ) -> tuple[Case, Any]:
     case = reacting()
     m = p.ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
     streams = {}
-    for s in (AQ, ORG):
-        props = StreamParameters(phase="Aq" if s == AQ else "Org")
+    for s in names:
+        props = StreamParameters(phase="Aq" if s == names[0] else "Org")
         m.fs.add_component(s + "_params", props)
         streams[s] = {
             "property_package": props,
             "has_energy_balance": False,
-            "has_pressure_balance": s == AQ,
-            "flow_direction": FlowDirection.forward if s == AQ else FlowDirection.backward,
+            "has_pressure_balance": s == names[0],
+            "flow_direction": FlowDirection.forward if s == names[0] else FlowDirection.backward,
         } | (settings or {}).get(s, {})
     package = mscontactor_reactions(case.problem, phases={AQ: "Aq", ORG: "Org"}) if predeclare else None
     m.fs.unit = MSContactor(
@@ -70,12 +73,12 @@ def contactor(
         inlet = getattr(m.fs.unit, s + "_inlet_state")[0]
         for j, amount in case.feed.items():
             f = AQUEOUS_INLET_SHARE[j]
-            n = scale * amount * (f if s == AQ else 1 - f)
+            n = scale * amount * (f if s == names[0] else 1 - f)
             inlet.flow[j].fix(n)
             for state in states.values():
                 state.flow[j].set_value(n)
-        inlet.temperature.fix(T if s == AQ else T + 10)
-        inlet.pressure.fix(1e5 if s == AQ else 1.1e5)
+        inlet.temperature.fix(T if s == names[0] else T + 10)
+        inlet.pressure.fix(1e5 if s == names[0] else 1.1e5)
     m.fs.temperature = p.Var(units=u.K, initialize=T)
     m.fs.temperature.fix()
     return case, m
@@ -204,9 +207,11 @@ def test_organic_only_product_without_transfers() -> None:
     np.testing.assert_array_equal(matrix, [[1]])
 
 
-def prommis_extraction(*, high_loading: bool = False) -> tuple[Case, Any]:
+def prommis_extraction(*, high_loading: bool = False, partial_ions: bool = False) -> tuple[Case, Any]:
     case = reacting()
     supports = {AQ: (D1[0], D1[2], D1[3], D1[5], D1[6]), ORG: (D1[1], D1[4])}
+    if partial_ions:
+        supports[ORG] += (D1[2], D1[3])
     phases = {AQ: "Aq", ORG: "Org"}
     case.feed[D1[4]] = 5.0 if high_loading else 0.01
     if high_loading:
@@ -237,9 +242,75 @@ def prommis_extraction(*, high_loading: bool = False) -> tuple[Case, Any]:
         inlet = getattr(unit, s + "_inlet_state")[0]
         outlet = getattr(unit, s)[0, 1]
         for j in js:
-            inlet.flow[j].fix(case.feed[j])
-            outlet.flow[j].set_value(case.feed[j])
+            rate = case.feed[j] / 2 if partial_ions and j in (D1[2], D1[3]) else case.feed[j]
+            inlet.flow[j].fix(rate)
+            outlet.flow[j].set_value(rate)
     return case, m
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_settling_requires_identified_liquids(explicit: bool) -> None:
+    names = ("raffinate", "solvent")
+    case, m = contactor(1, names=names)
+    assert not isinstance(case.problem.phases, eq.Discover)
+    mapping = dict(zip(names, ("heavy", "light"), strict=True))
+    phases = [replace(ph, name=name) for ph, name in zip(case.problem.phases, mapping.values(), strict=True)]
+    case.problem = replace(case.problem, phases=phases)
+    labels = {"aqueous": names[0], "organic": names[1]} if explicit else {}
+    adapter = attach(case, m, engine_phases=mapping, **labels)
+    if explicit:
+        assert p.value(adapter.stages[0, 1].settled_oa) > 0
+        adapter.require_light_organic()
+    else:
+        with pytest.raises(ValueError, match="aqueous=.*organic="):
+            adapter.require_light_organic()
+
+
+def test_settling_failure_preserves_stage_audits() -> None:
+    case, m = contactor(2)
+    adapter = attach(case, m)
+    m.fs.unit.aqueous[0, 1].flow[D1[5]].set_value(-1e-12)
+    reports = adapter.audit()
+    assert len(reports) == 2
+    for report in reports.values():
+        assert {"charge", "cold", "stability", "conserved_outlets"} <= report.keys()
+    failed = reports[0, 1]["settling"]
+    assert failed["status"] == "failed" and "invalid_input" in failed["message"]
+    with pytest.raises(ValueError, match=r"Settling failed at stage .*1.*invalid_input"):
+        adapter.require_light_organic()
+
+
+def test_molar_settling_without_ionic_mass() -> None:
+    case, m = contactor(1)
+    retained = case.model.parameters._source
+    assert retained is not None
+    source: Any = deepcopy(retained[0])
+    sodium = next(c for c in source["components"] if c["component_id"] == D1[2])
+    del sodium["fixed"]["molar_mass"]
+    case.model = Mixture(Parameters.from_mapping(source, components=D1))
+    assert case.model.parameters.molar_masses[2] == 0
+    adapter = attach(case, m)
+    stage = adapter.stages[0, 1]
+    assert stage.component("mass_density") is None
+    assert p.value(stage.settled_oa) > 0
+    assert adapter.audit()[0, 1]["settling"]["status"] == "unavailable"
+    with pytest.raises(ValueError, match="sodium-cation.*molar_masses="):
+        adapter.require_light_organic()
+
+
+def test_partial_ion_settling_constraint() -> None:
+    case, m = prommis_extraction(partial_ions=True)
+    adapter = adapt_mscontactor(
+        m.fs.extraction, model=case.model, problem=case.problem, pressure=1e5, **case.options
+    )
+    stage = adapter.stages[0, 1]
+    unit = m.fs.extraction.mscontactor
+    unit.organic_inlet_state[0].flow[D1[1]].unfix()
+    m.target = p.Constraint(expr=stage.settled_oa == p.value(stage.settled_oa))
+    assert np.isfinite(iscale.get_jacobian(m)[0].data).all()
+    direct = eq.solve_equilibrium(case.model, case.problem)
+    assert direct.success, direct.message
+    assert p.value(stage.molar_density[ORG]) == pytest.approx(direct.molar_densities[1], rel=1e-10)
 
 
 def test_settled_flows_and_swelling() -> None:

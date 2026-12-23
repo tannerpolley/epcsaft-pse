@@ -413,10 +413,18 @@ arguments, each `stages.stages[t, e]` exposes Pyomo expressions
 `Q_a` and `Q_o` (m³/s), and `settled_oa` (Q_o/Q_a). The Engine evaluates
 liquid density at the stage temperature, pressure and outlet composition.
 Mass density uses the same species molar masses as mass-flow conversion.
+If a molar stream lacks species molar masses, the volumetric expressions
+remain available. Supply `molar_masses=` in kg/mol to obtain `mass_density`.
+On Engine 0.2.2, outlets containing only some of the model's ions use a
+density record restricted to the outlet species for safe derivatives.
+This requires parameters loaded from a retained source.
+
 After solving, inspect `stages.audit()[t, e]["settling"]` for both mass
 densities and the ordering status. Call `stages.require_light_organic()`
 to raise a stage-specific error if organic density equals or exceeds aqueous
-density. This check leaves the solved phase identities and flows intact.
+density. The guard also raises if settling is unavailable or evaluation
+failed. The audit records these states as `unavailable` or `failed` with
+a diagnostic message when settling was attached. This check leaves the solved phase identities and flows intact.
 
 Stream names identify Engine phases unless mapped by `engine_phases` (or selected
 via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
