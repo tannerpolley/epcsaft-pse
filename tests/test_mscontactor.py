@@ -7,6 +7,7 @@ import weakref
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,8 @@ import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from epcsaft import Mixture, Parameters
 from epcsaft import equilibrium as eq
+from epcsaft import regression as reg
+from epcsaft.parameters import document_mapping
 from equilibrium_cases import D1, Case, T, reacting
 from idaes.core import FlowDirection, FlowsheetBlock  # type: ignore[import-untyped]
 from idaes.core.solvers import get_solver  # type: ignore[import-untyped]
@@ -311,6 +314,27 @@ def test_partial_ion_settling_constraint() -> None:
     direct = eq.solve_equilibrium(case.model, case.problem)
     assert direct.success, direct.message
     assert p.value(stage.molar_density[ORG]) == pytest.approx(direct.molar_densities[1], rel=1e-10)
+
+
+def test_partial_ion_settling_preserves_fitted_parameters() -> None:
+    case, m = prommis_extraction(partial_ions=True)
+    doc: Any = deepcopy(document_mapping(case.model.parameters))
+    butanol = next(c for c in doc["components"] if c["component_id"] == D1[1])
+    sigma = next(k for k in butanol["coefficients"] if k["family"] == "segment_diameter")
+    sigma["value"]["magnitude"] *= 1.02
+    altered = Parameters.from_mapping(doc, components=D1)
+    fitted = reg.fitted_parameters(case.model.parameters, SimpleNamespace(parameters=altered._native))  # type: ignore[arg-type]
+    fitted_model = Mixture(fitted)
+    adapter = adapt_mscontactor(
+        m.fs.extraction, model=fitted_model, problem=case.problem, pressure=1e5, **case.options
+    )
+    stage = adapter.stages[0, 1]
+    direct_prefit = eq.solve_equilibrium(case.model, case.problem)
+    direct_fitted = eq.solve_equilibrium(fitted_model, case.problem)
+    assert direct_prefit.success and direct_fitted.success
+    assert abs(direct_fitted.molar_densities[1] / direct_prefit.molar_densities[1] - 1.0) > 1e-2
+    assert p.value(stage.molar_density[ORG]) == pytest.approx(direct_fitted.molar_densities[1], rel=1e-10)
+    assert p.value(stage.molar_density[AQ]) == pytest.approx(direct_fitted.molar_densities[0], rel=1e-10)
 
 
 def test_settled_flows_and_swelling() -> None:

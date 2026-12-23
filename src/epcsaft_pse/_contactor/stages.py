@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from epcsaft import Mixture, Parameters
 from epcsaft import equilibrium as eq
+from epcsaft.parameters import document_mapping
 from idaes.core import FlowDirection, ProcessBlock, declare_process_block_class  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
@@ -173,12 +174,15 @@ def _add_settling(
         if present and present != ions and not supports_zero_weight_properties():
             # Older ASL differentiates with respect to absent ions even at fixed zero.
             # Restrict the density record to this outlet's declared support.
-            source = getattr(model.parameters, "_source", None)
-            if source is None:
-                raise ValueError(f"{s}: partial-ion settling derivatives require retained Engine parameters")
+            try:
+                document = document_mapping(model.parameters)
+            except ValueError as error:
+                raise ValueError(
+                    f"{s}: partial-ion settling derivatives require retained Engine parameters: {error}"
+                ) from error
             species = {j: species[j] for j in flows}
             support = tuple(j for j in model.component_ids if j in species.values())
-            model = Mixture(Parameters.from_mapping(source[0], components=support))
+            model = Mixture(Parameters.from_mapping(document, components=support))
         prop = EpcsaftBlock(
             model=model, state=cfg.state, species=species, phase="liquid",
             composition={j: flows.get(j, 0 * u.mol / u.s) for j in species},
