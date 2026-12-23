@@ -156,14 +156,15 @@ def test_declared_engine_requirement_and_cli(tmp_path: Path) -> None:
     project.write_text('[project]\ndependencies = ["EPCSAFT (<0.4, >=0.3.0)"]\n', encoding="utf-8")
     widened = engine_pin.declared_engine_requirement(project)
     assert widened == "epcsaft>=0.3.0,<0.4"
-    assert subprocess.check_output([*command, "--pyproject", str(project)], text=True).strip() == widened
+    assert subprocess.check_output(command) == b"epcsaft>=0.2.2,<0.3"
+    assert subprocess.check_output([*command, "--pyproject", str(project)]) == widened.encode("ascii")
 
 
 def test_candidate_conda_engine_selection() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "epcsaft>=0.2.2,<0.3" not in workflow
     candidate = workflow.split("  candidate-conda:", 1)[1]
-    assert 'print(record["sha256"], record["version"])' in candidate
+    assert 'sys.stdout.write("{sha256} {version}".format(**json.load(sys.stdin)))' in candidate
     assert 'echo "EXPECTED_CONDA_VERSION=$expected_version" >> "$GITHUB_ENV"' in candidate
     install = candidate.split("Build epcsaft-pse wheel and install with Conda Engine retained", 1)[1]
     run, channel = install.split('if [[ -n "$CONDA_RUN_ID" ]]; then', 1)[1].split("else", 1)

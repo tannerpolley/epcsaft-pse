@@ -898,7 +898,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "engine-spec":
-        print(declared_engine_requirement(args.pyproject))
+        sys.stdout.write(declared_engine_requirement(args.pyproject))
         return 0
 
     if args.command == "verify-manifest":

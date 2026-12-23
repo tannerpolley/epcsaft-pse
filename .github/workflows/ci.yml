@@ -365,7 +365,7 @@ jobs:
             verified=$(
               python scripts/engine_pin.py verify-conda "local-channel/$TARGET_PLATFORM" \
                 --platform "$TARGET_PLATFORM" --python "$TARGET_PYTHON" |
-                python -c 'import json, sys; record = json.load(sys.stdin); print(record["sha256"], record["version"])'
+                python -c 'import json, sys; sys.stdout.write("{sha256} {version}".format(**json.load(sys.stdin)))'
             )
             read -r expected_sha expected_version <<< "$verified"
             echo "EXPECTED_CONDA_SHA=$expected_sha" >> "$GITHUB_ENV"
