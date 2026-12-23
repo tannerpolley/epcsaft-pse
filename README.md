@@ -367,6 +367,17 @@ The pinned IDAES phase-routing build (tannerpolley/idaes-pse `ebea0f54`) adds
 phase-equilibrium control volume and an ideal `phaseFlow` Separator, or the
 PrOMMiS `Precipitator` linked to an equilibrium state.
 
+### Phase enthalpy (`enthalpy="phase"`)
+
+With Engine v10 and a record that supplies calorics for every fluid and solid,
+equilibrium states expose `enth_flow_phase[p]` in W. Each fluid contributes its
+own enthalpy and each solid outlet sums the solids mapped to that IDAES phase.
+Use these terms for the outlets of a `Flash` with `phase_outlet_map`. States
+without phase equilibrium, including standard `HeatExchanger` sides, use the
+system total and its consumer restrictions. Neither mode defines molar enthalpy.
+For one liquid with free solids, set `candidate_solids=True` so absent solids
+have zero enthalpy and the equilibrium rows remain active.
+
 ## MSContactor equilibrium stages
 
 For steady stages, use two liquid–liquid or vapor–liquid streams with distinct
@@ -698,6 +709,8 @@ separate value and first-order ASL readers while the exact Lagrangian Hessian is
 evaluated at the current point only when requested (`CyIpoptNLP` probes Jacobian
 and Hessian sparsity once at initialization). Non-equilibrium, first-order and
 grey-box models retain `PyomoNLP` and `PyomoNLPWithGreyBoxBlocks`.
+`ConservedEquilibriumParameterBlock` flowsheets use the same split ASL readers
+and exact Hessians through `get_coupled_cyipopt_solver(m)`.
 
 ## Runnable examples
 
