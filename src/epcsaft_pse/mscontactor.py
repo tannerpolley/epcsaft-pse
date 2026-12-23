@@ -24,6 +24,12 @@ from ._contactor.energy import (
     check_reactive_inlets,
 )
 from ._contactor.flows import admit_flow_basis, resolve_molar_masses
+from ._contactor.guards import (
+    SaltDomain,
+    admit_salt_domain,
+    check_third_phase,
+    packet_domains,
+)
 from ._contactor.imposed_rows import (
     Pair,
     _imposed_rows,
@@ -52,6 +58,7 @@ __all__ = [
     "_inlet_enthalpy",
     "adapt_mscontactor",
     "check_reactive_inlets",
+    "check_third_phase",
     "initialize_sx_circuit",
     "mscontactor_reactions",
 ]
@@ -73,6 +80,7 @@ def adapt_mscontactor(
     engine_phases: Mapping[str, str] | None = None,
     molar_masses: Mapping[str, Any] | None = None,
     counter_ion: str | None = None,
+    salt_domain: SaltDomain | None = None,
     energy: bool = False,
     candidate_solids: bool = False,
     volume: Any = None,
@@ -82,6 +90,11 @@ def adapt_mscontactor(
     **options: Any,
 ) -> ContactorEquilibrium:
     """Attach equilibrium stages to an initialized MSContactor or PrOMMiS SolventExtraction.
+
+    Steady aqueous/organic contacts check native packet salt bounds at the aqueous
+    inlet and any supplementary salt_domain limits before stage construction.
+    Initialization checks the organic liquid for a third-liquid witness. Repeat
+    check_third_phase(adapter) after solving. No witness is not a stability certificate.
 
     With volume (m³), supply initial_holdup (mol by species), energy=True and
     outlet_closure(stage, t, e) returning two equations. The dynamic flowsheet
@@ -146,7 +159,8 @@ def adapt_mscontactor(
         pressure=pressure,
     )
     settling_streams = None
-    if volume is None and all(ph.kind == "liquid" for ph in declared_phases):
+    two_liquids = all(ph.kind == "liquid" for ph in declared_phases)
+    if two_liquids:
         if aqueous is not None or organic is not None:
             settling_streams = stream_pair
         elif set(stream_pair) == {"aqueous", "organic"}:
@@ -155,9 +169,18 @@ def adapt_mscontactor(
             by_phase = {ph: s for s, ph in native_phase.items()}
             settling_streams = (by_phase["aqueous"], by_phase["organic"])
     physical_masses = resolve_molar_masses(
-        unit, stream_pair, model, names, molar_masses, settling=settling_streams is not None
+        unit, stream_pair, model, names, molar_masses, settling=volume is None and settling_streams is not None
     )
     resolved_masses = physical_masses if unit.flow_basis == MaterialFlowBasis.mass else None
+    native_salt, domains = packet_domains(model) if two_liquids else (False, [])
+    if salt_domain is not None:
+        domains.append(salt_domain)
+    if native_salt or domains:
+        if volume is not None or settling_streams is None or physical_masses is None:
+            raise ValueError("Salt domain requires identified aqueous and organic steady liquid streams")
+        admit_salt_domain(
+            unit, model, domains, settling_streams, phases, names, physical_masses, resolved_masses,
+        )
     if volume is not None:
         if problem.reactions and resolved_masses is not None:
             mscontactor_reactions(
@@ -166,6 +189,7 @@ def adapt_mscontactor(
         with preserve_initialization(unit, enabled=True):
             return attach_dynamics(
                 unit, model=model, problem=problem, streams=canonical_streams,
+                organic=settling_streams[1] if settling_streams else None,
                 native_phase=native_phase, names=names, phases=phases, molar_masses=resolved_masses,
                 temperature=temperature, pressure=pressure, identity_component=identity_component,
                 volume=volume, initial_holdup=initial_holdup, outlet_closure=outlet_closure,
@@ -183,7 +207,7 @@ def adapt_mscontactor(
         molar_masses=resolved_masses,
         reaction_keys=reaction_keys or {},
     )
-    with preserve_initialization(unit, enabled=bool(solids)):
+    with preserve_initialization(unit, enabled=bool(solids) or settling_streams is not None):
         unit.equilibrium_stages = assemble_stages(
             unit,
             model=model,

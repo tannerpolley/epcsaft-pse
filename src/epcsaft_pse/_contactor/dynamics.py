@@ -29,6 +29,7 @@ from .energy import (
     precheck_energy_inlets,
 )
 from .flows import MOLAR_FLOW, from_molar_amount, stage_flows, to_molar_flow
+from .guards import check_stage
 from .stages import ContactorEquilibrium, _bind_stage_state, _stage_specification
 
 u = p.units
@@ -289,6 +290,7 @@ def attach_dynamics(
     model: Mixture,
     problem: eq.Problem,
     streams: tuple[str, str],
+    organic: str | None,
     native_phase: Mapping[str, str],
     names: dict[str, str],
     phases: Mapping[str, str],
@@ -432,6 +434,9 @@ def attach_dynamics(
                 **options,
             )
             g.equilibrium.initialize()
+            if organic is not None:
+                g._organic_outlet = (organic, {j: g.phase_comp_amount[organic, j] for j in components[organic]})
+                check_stage(g, (t, e))
             if problem.reactions:
                 # Ipopt also tests unscaled residuals. Large phase amounts can exceed
                 # the absolute constraint limit at a relative split error below 1e-11.

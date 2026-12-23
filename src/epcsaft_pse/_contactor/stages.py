@@ -29,6 +29,7 @@ from .energy import (
     precheck_energy_inlets,
 )
 from .flows import from_molar_amount, stage_flows, to_molar_flow
+from .guards import check_stage
 from .imposed_rows import Pair
 from .solids import audit_solid, select_solid, verify_anchor
 from .streams import SpeciesMap, fluid_phases
@@ -209,6 +210,9 @@ def _add_settling(
             composition={j: flows.get(j, 0 * u.mol / u.s) for j in species},
             counter_ion=ion, ion_floor=None, derivatives=cfg.derivatives, outputs={},
         )
+        if label == "o":
+            stage._organic_outlet = (s, flows)
+            check_stage(stage, stage.index())
         stage.add_component("liquid_" + label, prop)
         stage.molar_density[s] = prop._property("density", None) * u.mol / u.m**3
         total = sum(flows.values())
