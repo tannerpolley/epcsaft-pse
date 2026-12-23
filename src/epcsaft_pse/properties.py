@@ -489,8 +489,10 @@ class _ConservedStateBlock(StateBlock):
         }
         try:
             fix_state_vars(self, state_args)
-            for state in self.values():
-                state.initialize_state(keep_branch=keep_branch)
+            # Every check and branch decision runs before any state is switched, seeded or scaled.
+            branches = [state._check_state(keep_branch=keep_branch) for state in self.values()]
+            for state, precipitating in zip(self.values(), branches, strict=True):
+                state._seed_state(precipitating)
         except Exception:
             revert_state_vars(self, flags)
             raise
@@ -519,10 +521,13 @@ class _ConservedStateBlock(StateBlock):
 class ConservedEquilibriumStateData(StateBlockData):
     """Inventory flows split into the Engine's equilibrium phases."""
 
+    # The inherited property returns parent_component().default_initializer: itself on a scalar state block.
+    default_initializer = StateBlock.default_initializer
+
     @property
     def precipitating(self) -> bool:
         """Whether the saturated branch is active. Read from the model, so restored flags cannot contradict it."""
-        return bool(self.equilibrium.active)
+        return bool(self.config.has_phase_equilibrium and self.equilibrium.active)
 
     def build(self) -> None:
         super().build()
@@ -720,33 +725,40 @@ class ConservedEquilibriumStateData(StateBlockData):
                     f"beyond {CHARGE_RTOL:g} × {scale:g}. A fixed feed must be electroneutral; it is never projected."
                 )
 
-    def initialize_state(self, *, keep_branch: bool = False) -> None:
-        """Check charge, Engine-control support and admission, choose the branch and seed.
+    def initialize_state(self) -> None:
+        """Check charge, Engine-control support and admission, choose the branch and seed."""
+        self._seed_state(self._check_state())
 
-        With ``keep_branch`` a state that needs the other branch raises SaturationBranchError instead of switching.
+    def _check_state(self, *, keep_branch: bool = False) -> bool | None:
+        """Check charge, Engine-control support and admission. Returns the branch a free solid needs, else None.
+
+        With ``keep_branch`` a state that needs the other branch raises SaturationBranchError.
         """
         self._check_charge()
-        system = self.component("enth_flow") is not None
-        if not (self.config.has_phase_equilibrium or system):
-            return
         params = self.params
+        if not (self.config.has_phase_equilibrium or self.component("enth_flow") is not None):
+            return None
         params._check_controls([value(self.flow_mol_comp[c]) for c in params._controls], self.name)
         if params.config.admission is not None:
             params.config.admission(self)
-        if system:
+        if not (self.config.has_phase_equilibrium and params._guard):
+            return None
+        index = self.saturation_index()
+        precipitating = index > SATURATION_THRESHOLD
+        if keep_branch and precipitating != self.precipitating:
+            needed = "saturated" if precipitating else "undersaturated"
+            raise SaturationBranchError(
+                f"{self.name}: saturation index {index:.6g} needs the {needed} branch, which is not active. "
+                "IDAES initializers restore active flags and cannot switch it. Choose the branch first with the "
+                "unit's own initialize(), or the state block's own if it stands alone."
+            )
+        return precipitating
+
+    def _seed_state(self, precipitating: bool | None) -> None:
+        """Select the checked branch and seed the enthalpy and equilibrium."""
+        if self.component("enth_flow") is not None:
             self.seed_enthalpy()
-        if not self.config.has_phase_equilibrium:
-            return
-        if params._guard:
-            index = self.saturation_index()
-            precipitating = index > SATURATION_THRESHOLD
-            if keep_branch and precipitating != self.precipitating:
-                needed = "saturated" if precipitating else "undersaturated"
-                raise SaturationBranchError(
-                    f"{self.name}: saturation index {index:.6g} needs the {needed} branch, which is not active. "
-                    "IDAES initializers restore active flags and cannot switch it. Choose the branch first with "
-                    "the state's or unit's own initialize()."
-                )
+        if precipitating is not None:
             self._select_branch(precipitating)
         self.seed_equilibrium()
 

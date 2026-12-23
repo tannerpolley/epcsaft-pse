@@ -10,6 +10,7 @@ import pyomo.environ as pe  # type: ignore[import-untyped]
 import pytest
 from carbonation_inputs import reference_solid_mol_kg
 from idaes.core.initialization import InitializationStatus, InitializerBase  # type: ignore[import-untyped]
+from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.exceptions import ConfigurationError  # type: ignore[import-untyped]
 from idaes.core.util.initialization import propagate_state  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
@@ -66,6 +67,14 @@ def snapshot(block: Any) -> dict[str, Any]:
     return seen
 
 
+def everything(state: Any) -> dict[str, Any]:
+    """Every value and scaling factor, which IDAES does not restore. The inactive saturation index only mirrors a check."""
+    return {
+        v.name: (v.value, iscale.get_scaling_factor(v))
+        for v in state.component_data_objects(pe.Var, active=True, descend_into=True)
+    }
+
+
 def initialize(block: Any, **config: Any) -> None:
     before = snapshot(block)
     assert block.default_initializer(**config).initialize(block) == InitializationStatus.Ok
@@ -106,6 +115,7 @@ def test_feed_and_product(unit: Any, fixed: bool) -> None:
     specify(m.fs.unit.outlet if unit is Feed else m.fs.unit.inlet, scaled(params, 0.4), T + 7, fixed=fixed)
     initialize(m.fs.unit)
     state = m.fs.unit.properties[0]
+    assert state.precipitating is False  # no equilibrium rows, so no branch
     assert state.temperature.value == T + 7 and state.pressure.value == P
     expected = 0.4 * sum(params.anchor.values()) * pe.value(state.enth_mol_phase["Liq"])
     assert pe.value(state.get_enthalpy_flow_terms("Liq")) == pytest.approx(expected, rel=1e-12)
@@ -234,6 +244,15 @@ def test_indexed_state_block_reproduces_the_record() -> None:
             assert pe.value(m.fs.states[i].flow_mol_phase_comp_true[tuple(key.split("|"))]) == pytest.approx(
                 expected, rel=1e-6, abs=1e-8 * ref["feed_total"]
             ), (i, key)
+
+
+def test_scalar_state_block() -> None:
+    m = sle_flowsheet()
+    m.fs.state = state = m.fs.params.build_state_block(has_phase_equilibrium=True, defined_state=True)
+    for e, n in per_kg(3.0, 1.30, 1.15).items():
+        state.flow_mol_comp[e].fix(n)
+    initialize(state)
+    assert solid(state) == pytest.approx(reference_solid_mol_kg(3.0, li=1.30, c=1.15), rel=1e-6)
 
 
 def test_candidate_solids_need_no_branch() -> None:
@@ -374,25 +393,34 @@ def test_hook_failure_on_a_later_index_restores_every_state() -> None:
     for i, li in enumerate((1.30, 0.10)):
         for e, n in per_kg(3.0, li, 1.15).items():
             states[i].flow_mol_comp[e].set_value(n)
+    before = snapshot(states), everything(states[0])
     refuses(states, SaturationBranchError, r"states\[1\].*needs the undersaturated branch")
-    before = snapshot(states)
     with pytest.raises(SaturationBranchError):
         states.fix_initialization_states()  # a direct caller has no initializer to restore the flags
-    assert snapshot(states) == before
+    assert (snapshot(states), everything(states[0])) == before
     states[1].flow_mol_comp["Li"].set_value(None)
     with pytest.raises(ConfigurationError, match="does not have a value"):
         states.fix_initialization_states()
-    assert snapshot(states) == before
+    assert (snapshot(states), everything(states[0])) == before
+    # The legacy route may switch branches, so a bad index must not leave an earlier one switched.
+    for i, li in enumerate((0.10, 1.30)):
+        for e, n in per_kg(3.0, li, 1.15).items():
+            states[i].flow_mol_comp[e].set_value(n)
+    states[1].flow_mol_comp["Na"].set_value(1.0)
+    before = snapshot(states), everything(states[0])
+    with pytest.raises(ValueError, match=r"states\[1\].*never projected"):
+        states.initialize()
+    assert (snapshot(states), everything(states[0])) == before
 
 
 # --- Refusals ---------------------------------------------------------------------------------
 
 
 def test_refused_feeds_restore_the_model() -> None:
-    _, unit, feed = carbonation(1.30)
+    _m, unit, feed = carbonation(1.30)  # keep the model: a block holds only a weak reference to its parent
     unit.inlet.flow_mol_comp[0, "Na"].fix(feed["Na"] * (1 + 1e-6))
     refuses(unit, ValueError, "never projected")
-    _, unit, _ = carbonation(1.30, nacl=6.5)
+    _m, unit, _ = carbonation(1.30, nacl=6.5)
     refuses(unit, ValueError, "outside the carbonation domain")
 
 
