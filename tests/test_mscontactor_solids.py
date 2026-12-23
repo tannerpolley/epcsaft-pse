@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from dataclasses import replace
+from functools import cache
 from math import fsum, inf, log
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from test_mscontactor_flows import (
 )
 
 from epcsaft_pse import (
+    EpcsaftBlock,
     SaturationBranchError,
     adapt_mscontactor,
     check_solid_branches,
@@ -121,6 +123,70 @@ def _closure(m: Any, cfg: dict[str, Any], li: float, *, side_li: float = 0) -> N
         assert li_in - n[LI] - 4 * solid == pytest.approx(-1.968, abs=0.0005)
 
 
+# Release 0.2.2 refuses every declared solid before searching. Later builds of the same version search.
+SOLID_REFUSAL = "stability trials are not admitted with solids"
+
+
+def _native_stability(model: Any, problem: Any) -> Any:
+    """Ask the Engine directly. Return its report, or None for the release refusal alone."""
+    native = eq.solve_equilibrium(model, problem)
+    assert native.success, native.message
+    assert native.solid_amounts[0] > 0
+    compiled = eq.compile_problem(model, problem)
+    try:
+        return eq.stability_test(compiled, native)
+    except ValueError as error:
+        # An Engine with the later search interface has no reason to refuse a solid.
+        if str(error) != SOLID_REFUSAL or hasattr(eq, "stability_test_global"):
+            raise
+        return None
+
+
+@cache
+def _unstable_solid_case() -> tuple[Any, Any, Any]:
+    """Omit the vapor from a CO2-rich liquid with Li2CO3, so a working search must find it."""
+    options = vlse(T, P)
+    model, problem = options["model"], options["problem"]
+    liquid = [phase for phase in problem.phases if phase.kind == "liquid"]
+    problem = replace(problem, phases=liquid, feed=eq.Amounts(_feed(4)))
+    report = _native_stability(model, problem)
+    if report is not None:
+        assert report.descent == "resolved_descent", report.message
+        assert any(t.phase.kind.name == "Vapor" and t.quantities["tpd_over_rt"] < 0 for t in report.witnesses)
+    return model, problem, report
+
+
+def _assert_solid_stability(audit: dict[str, Any], cfg: dict[str, Any], li: float) -> None:
+    report = _native_stability(cfg["model"], replace(cfg["problem"], feed=eq.Amounts(_feed(li))))
+    # One Engine cannot search the unstable state and refuse this one, or the reverse.
+    assert (report is None) == (_unstable_solid_case()[2] is None)
+    if report is None:
+        assert audit["stability"] == {"status": "refused", "message": SOLID_REFUSAL}
+        return
+    # A finite search that finished every trial. It does not prove global stability.
+    assert report.completed and report.trials and not report.undecided and not report.witnesses, report.message
+    assert report.descent == "no_witness"
+    assert audit["stability"] == {"status": "none found (not a certificate)", "message": report.message}
+
+
+def test_unstable_fluid_with_solid_reaches_audit() -> None:
+    model, problem, report = _unstable_solid_case()
+    feed = _feed(4)
+    m = p.ConcreteModel()
+    m.b = EpcsaftBlock(
+        model=model, problem=problem, mode="equilibrium", state={"temperature": T, "pressure": P},
+        composition={j: feed.get(j, 0.0) for j in model.component_ids}, basis="mol", counter_ion=CL,
+        outputs={("solid_amount", problem.solids[0].name): None},
+    )
+    m.b.initialize()
+    audit = m.b.audit()
+    assert audit["cold"]["status"] == "same", audit
+    if report is None:
+        assert audit["stability"] == {"status": "refused", "message": SOLID_REFUSAL}
+    else:
+        assert audit["stability"] == {"status": "witness found", "message": report.message}
+
+
 @pytest.mark.parametrize("li", [0, 1, 2, 2.03, 2.032214438463, 2.032214445292, 2.035, 4, 4.6, 5, 6])
 def test_solid_branch(li: float) -> None:
     m, cfg = _case(li, reverse=li == 4.6)
@@ -147,7 +213,7 @@ def test_solid_branch(li: float) -> None:
     assert report["branch"] == ("present" if present else "absent")
     if present:
         assert report["removal"] > 0 and abs(report["index"]) <= 1e-8 and report["replay"] == "same"
-        assert audit["stability"]["status"] == "refused"
+        _assert_solid_stability(audit, cfg, li)
     else:
         assert report["removal"] == 0.0 and report["index"] <= 1e-8
         if li == 0:
