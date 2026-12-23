@@ -231,12 +231,22 @@ def declared_dependencies(
     return resolved
 
 
-def engine_version_compatible(version: str, pyproject_path: Path = ROOT / "pyproject.toml") -> bool:
-    parse_version(version)
+def _engine_clauses(pyproject_path: Path) -> tuple[tuple[str, str], ...]:
     deps = declared_dependencies(pyproject_path)
     if "epcsaft" not in deps:
         raise ValueError(f"missing epcsaft dependency in {pyproject_path}")
-    return version_satisfies(version, deps["epcsaft"])
+    return deps["epcsaft"]
+
+
+def declared_engine_requirement(pyproject_path: Path = ROOT / "pyproject.toml") -> str:
+    """Render the validated core requirement with lower bounds first."""
+    clauses = sorted(_engine_clauses(pyproject_path), key=lambda clause: clause[0].startswith("<"))
+    return "epcsaft" + ",".join(op + bound for op, bound in clauses)
+
+
+def engine_version_compatible(version: str, pyproject_path: Path = ROOT / "pyproject.toml") -> bool:
+    parse_version(version)
+    return version_satisfies(version, _engine_clauses(pyproject_path))
 
 
 def normalize_wheel_target(wheel_name: str, tags: list[str] | None = None) -> dict[str, Any]:
@@ -878,12 +888,19 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_verify.add_argument("--sidecar", type=Path, help="explicit .whl.sha256 sidecar path")
     p_verify.add_argument("--require-sidecar", action="store_true", help="require matching <wheel>.sha256 sidecar")
 
+    p_spec = sub.add_parser("engine-spec", help="print the declared Engine requirement")
+    p_spec.add_argument("--pyproject", type=Path, default=ROOT / "pyproject.toml")
+
     p_conda = sub.add_parser("verify-conda", help="verify a D5/D6 Conda platform artifact directory")
     p_conda.add_argument("subdir", type=Path)
     p_conda.add_argument("--platform", choices=CONDA_PLATFORMS, required=True)
     p_conda.add_argument("--abi", "--python", dest="python_version", help="select verified record for Python version")
 
     args = parser.parse_args(argv)
+    if args.command == "engine-spec":
+        sys.stdout.write(declared_engine_requirement(args.pyproject))
+        return 0
+
     if args.command == "verify-manifest":
         if args.manifest is not None:
             raw_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))

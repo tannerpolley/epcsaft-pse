@@ -362,12 +362,14 @@ jobs:
             gh run download "$CONDA_RUN_ID" --repo tannerpolley/epcsaft \
               --name "conda-packages-$TARGET_PLATFORM" --dir "local-channel/$TARGET_PLATFORM"
             unset GH_TOKEN
-            expected_sha=$(
+            verified=$(
               python scripts/engine_pin.py verify-conda "local-channel/$TARGET_PLATFORM" \
                 --platform "$TARGET_PLATFORM" --python "$TARGET_PYTHON" |
-                python -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["sha256"])'
+                python -c 'import json, sys; sys.stdout.write("{sha256} {version}".format(**json.load(sys.stdin)))'
             )
+            read -r expected_sha expected_version <<< "$verified"
             echo "EXPECTED_CONDA_SHA=$expected_sha" >> "$GITHUB_ENV"
+            echo "EXPECTED_CONDA_VERSION=$expected_version" >> "$GITHUB_ENV"
           fi
       - name: Build epcsaft-pse wheel and install with Conda Engine retained
         env:
@@ -384,10 +386,11 @@ jobs:
             conda run -n conda-index-tool python -m conda_index local-channel
             channel_uri=$(python -c 'import sys; from pathlib import Path; sys.stdout.write(Path("local-channel").resolve().as_uri())')
             conda install -n epcsaft-conda-joint --yes --override-channels -c "$channel_uri" -c conda-forge \
-              "python=${TARGET_PYTHON}.*" "epcsaft>=0.2.2,<0.3" pip
+              "python=${TARGET_PYTHON}.*" "epcsaft==${EXPECTED_CONDA_VERSION}" pip
           else
+            epcsaft_spec=$(python scripts/engine_pin.py engine-spec)
             conda install -n epcsaft-conda-joint --yes --override-channels -c "$CONDA_CHANNEL" -c conda-forge \
-              "python=${TARGET_PYTHON}.*" "epcsaft>=0.2.2,<0.3" pip
+              "python=${TARGET_PYTHON}.*" "$epcsaft_spec" pip
           fi
           pse_wheel=(dist/epcsaft_pse-*.whl)
           python -m pip install "${pse_wheel[0]}"
