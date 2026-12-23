@@ -14,6 +14,7 @@ from idaes.core import FlowDirection, ProcessBlock, declare_process_block_class 
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import replace_expressions  # type: ignore[import-untyped]
 from pyomo.environ import Block, Constraint, Expression, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
@@ -66,6 +67,24 @@ class _StageEquilibriumData(EpcsaftBlockData):
             pair: (outlet, self._equilibrium.row(("phase_comp_amount", pair)))
             for pair, outlet in self.config.conserved_outlets.items()
         }
+
+    def reanchor(self) -> None:
+        """Recompile at the live stage feed and replace the embedded ASL string in every row."""
+        self._check_charge()
+        rows = self._equilibrium
+        assert rows is not None
+        anchor = rows.problem_at_inputs(rows.problem)
+        record = rows._compile(self.config, anchor)
+        change = {id(rows.record): record}
+        # Preserve unit conversions, caller scaling transforms and constraint identities.
+        for key, expr in self._expressions.items():
+            self._expressions[key] = replace_expressions(expr, change)
+            row = self.output_constraints[key]
+            row.set_value(replace_expressions(row.expr, change))
+        for pair, (outlet, callback) in self.conserved.items():
+            self.conserved[pair] = outlet, replace_expressions(callback, change)
+        rows.problem, rows.record = anchor, record
+        rows.args = (*rows.args[:-1], record)
 
     def initialize(self) -> None:
         masses: Mapping[str, float] | None = self.config.outlet_molar_masses
