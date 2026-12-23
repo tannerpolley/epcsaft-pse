@@ -185,9 +185,9 @@ def check_distributions(
     """Verify built epcsaft-pse wheel and sdist metadata, BSD-3-Clause files, and test exclusion."""
     project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     version = str(project["version"])
-    if expected_tag:
+    if expected_tag is not None:
         clean_tag = expected_tag.removeprefix("refs/tags/")
-        if clean_tag.startswith("v") and clean_tag != f"v{version}":
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", clean_tag) or clean_tag != f"v{version}":
             raise ValueError(f"release tag {clean_tag!r} does not match pyproject.toml version {version!r}")
 
     wheel = dist_dir / f"epcsaft_pse-{version}-py3-none-any.whl"

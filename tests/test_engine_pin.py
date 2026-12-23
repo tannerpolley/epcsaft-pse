@@ -146,6 +146,55 @@ def _make_conda_subdir(
     return records
 
 
+def test_declared_engine_requirement_and_cli(tmp_path: Path) -> None:
+    command = [sys.executable, str(ROOT / "scripts/engine_pin.py"), "engine-spec"]
+    current = engine_pin.declared_engine_requirement()
+    assert current == "epcsaft>=0.2.2,<0.3"
+    assert subprocess.check_output(command, text=True).strip() == current
+
+    project = tmp_path / "pyproject.toml"
+    project.write_text('[project]\ndependencies = ["EPCSAFT (<0.4, >=0.3.0)"]\n', encoding="utf-8")
+    widened = engine_pin.declared_engine_requirement(project)
+    assert widened == "epcsaft>=0.3.0,<0.4"
+    assert subprocess.check_output([*command, "--pyproject", str(project)], text=True).strip() == widened
+
+
+def test_candidate_conda_engine_selection() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "epcsaft>=0.2.2,<0.3" not in workflow
+    candidate = workflow.split("  candidate-conda:", 1)[1]
+    assert 'print(record["sha256"], record["version"])' in candidate
+    assert 'echo "EXPECTED_CONDA_VERSION=$expected_version" >> "$GITHUB_ENV"' in candidate
+    install = candidate.split("Build epcsaft-pse wheel and install with Conda Engine retained", 1)[1]
+    run, channel = install.split('if [[ -n "$CONDA_RUN_ID" ]]; then', 1)[1].split("else", 1)
+    assert '"epcsaft==${EXPECTED_CONDA_VERSION}"' in run
+    assert "epcsaft_spec=$(python scripts/engine_pin.py engine-spec)" in channel
+    assert '"$epcsaft_spec" pip' in channel
+
+
+def test_publish_workflow_release_and_digest_gates() -> None:
+    workflow = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+    inputs, jobs = workflow.split("\njobs:", 1)
+    dry_run = inputs.split("      dry_run:", 1)[1]
+    assert "type: boolean" in dry_run and "default: false" in dry_run
+    build, publish = jobs.split("\n  publish:\n", 1)
+    gate = "if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}"
+    assert gate in build and publish.lstrip().startswith(gate)
+    assert r'[[ "$TARGET_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]' in build
+    assert 'gh release view "$TARGET_REF" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft' in build
+    assert ".isDraft == false and .tagName == $tag" in build
+    assert 'gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TARGET_REF" --jq .sha' in build
+    assert build.index('test "$tag_commit" = "$(git rev-parse HEAD)"') < build.index("uv build")
+    assert 'if [[ "$DRY_RUN" != true ]]; then\n            tag_args=(--tag "$TARGET_REF")' in build
+    assert 'check-distributions dist "${tag_args[@]}"' in build
+    digest = "$(cd dist && sha256sum -- * | sha256sum | cut -d' ' -f1)"
+    assert f"dist_digest={digest}" in build
+    assert "dist_digest: ${{ steps.check.outputs.dist_digest }}" in build
+    assert "DIGEST: ${{ needs.build.outputs.dist_digest }}" in publish
+    verify = publish.index(f'test "{digest}" = "$DIGEST"')
+    assert publish.index("actions/download-artifact") < verify < publish.index("pypa/gh-action-pypi-publish")
+
+
 def test_pyproject_and_lock_constraints() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
@@ -755,8 +804,10 @@ def test_distribution_metadata_checker_rejects_leaked_tests_and_wrong_tag(tmp_pa
 
     write_pair()
     check_joint_install.check_distributions(tmp_path, expected_tag=f"v{version}")
-    with pytest.raises(ValueError, match="does not match pyproject.toml version"):
-        check_joint_install.check_distributions(tmp_path, expected_tag="v9.9.9")
+    check_joint_install.check_distributions(tmp_path, expected_tag=f"refs/tags/v{version}")
+    for ref in ("", "main", COMMIT, f"dry-run-v{version}-test", "v9.9.9", f"v{version}-rc1"):
+        with pytest.raises(ValueError, match="does not match pyproject.toml version"):
+            check_joint_install.check_distributions(tmp_path, expected_tag=ref)
 
     write_pair(bad_dep=True)
     with pytest.raises(ValueError, match="core Requires-Dist"):

@@ -6,33 +6,60 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Tag or commit to publish, for example v0.3.1 (empty uses the dispatched ref)
+        description: Published release tag (e.g. v0.4.0) required unless dry run (empty uses the dispatched ref)
         type: string
         default: ""
+      dry_run:
+        description: Build and verify distributions without publishing to PyPI
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
+    outputs:
+      dist_digest: ${{ steps.check.outputs.dist_digest }}
+    env:
+      TARGET_REF: ${{ inputs.ref || github.ref_name }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
+      - name: Verify published release and tag commit
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TARGET_REF" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft |
+            jq -e --arg tag "$TARGET_REF" '.isDraft == false and .tagName == $tag'
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TARGET_REF" --jq .sha)
+          test "$tag_commit" = "$(git rev-parse HEAD)"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.28"
           python-version: "3.13"
           enable-cache: false
       - name: Build and check distributions
+        id: check
         env:
-          TARGET_REF: ${{ inputs.ref || github.ref_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
+          set -euo pipefail
           uv build --out-dir dist
           uvx twine check --strict dist/*
-          python3 scripts/check_joint_install.py check-distributions dist --tag "$TARGET_REF"
+          tag_args=()
+          if [[ "$DRY_RUN" != true ]]; then
+            tag_args=(--tag "$TARGET_REF")
+          fi
+          python3 scripts/check_joint_install.py check-distributions dist "${tag_args[@]}"
+          dist_digest=$(cd dist && sha256sum -- * | sha256sum | cut -d' ' -f1)
+          echo "dist_digest=$dist_digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
@@ -40,6 +67,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     needs: build
     runs-on: ubuntu-24.04
     environment:
@@ -52,4 +80,10 @@ jobs:
         with:
           name: dist
           path: dist/
+      - name: Verify distribution digest
+        env:
+          DIGEST: ${{ needs.build.outputs.dist_digest }}
+        run: |
+          set -euo pipefail
+          test "$(cd dist && sha256sum -- * | sha256sum | cut -d' ' -f1)" = "$DIGEST"
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
