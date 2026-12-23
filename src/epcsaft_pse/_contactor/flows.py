@@ -89,11 +89,6 @@ def component_molar_masses(
     for j, native in names.items():
         sup_val = parse_molar_mass(j, supplied[j]) if supplied is not None and j in supplied else None
         stm_val = streams_mw.get(j)
-        if counts[native] > 1:
-            values = alias_masses.setdefault(native, [])
-            values.extend(m for m in (stm_val, sup_val, native_mw.get(native)) if m and m > 0 and math.isfinite(m))
-            if values and not math.isclose(min(values), max(values), rel_tol=1e-12):
-                raise ValueError(f"Conflicting molar masses for aliases of {native!r} (kg/mol): {values}")
         if stm_val is not None and sup_val is not None and not math.isclose(stm_val, sup_val, rel_tol=1e-12):
             raise ValueError(
                 f"Supplied molar_masses[{j!r}]={sup_val:g} kg/mol conflicts with stream mw_comp {stm_val:g} kg/mol"
@@ -106,6 +101,11 @@ def component_molar_masses(
             resolved[j] = float(mw)
         elif required:
             raise ValueError(f"Missing molar mass for {j} ({native}); supply stream mw_comp or molar_masses in kg/mol")
+        if counts[native] > 1 and j in resolved:
+            values = alias_masses.setdefault(native, [])
+            values.append(resolved[j])
+            if not math.isclose(min(values), max(values), rel_tol=1e-12):
+                raise ValueError(f"Conflicting molar masses for aliases of {native!r} (kg/mol): {values}")
     return resolved
 
 

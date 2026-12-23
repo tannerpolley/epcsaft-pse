@@ -445,10 +445,10 @@ species, give each stream its own complete map, for example
 Each stream must cover its declared phase support exactly once. The adapter
 sums both water feeds into one Engine amount and binds the two outlets
 separately. Either alias can identify a species in `identity_component` or
-`counter_ion`. Keep `molar_masses` keyed by flowsheet name. Alias masses
-must agree across streams, supplied values and Engine parameters to a relative
-tolerance of `1e-12`. Different names for a shared species are supported only
-in steady isothermal fluid–fluid stages without solids.
+`counter_ion`. Keep `molar_masses` keyed by flowsheet name. Resolved molar masses of aliases
+of the same Engine species must agree to a relative tolerance of `1e-12`.
+Different names for a shared species are supported only in steady isothermal
+fluid–fluid stages without solids.
 
 IDAES handles same-name transfers. The heterogeneous package adds one
 `transfer:<Engine ID>` extent per shared species with different names, positive

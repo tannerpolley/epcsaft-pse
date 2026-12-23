@@ -5,15 +5,15 @@ from math import fsum
 from typing import Any
 
 import numpy as np
-import pyomo.environ as p
+import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
 from epcsaft import equilibrium as eq
 from equilibrium_cases import D1, Case, T, reacting
-from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis
-from idaes.models.unit_models import MSContactor
-from idaes.models.unit_models.mscontactor import _get_state_blocks
-from prommis.solvent_extraction.solvent_extraction import SolventExtraction
-from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP
+from idaes.core import FlowDirection, FlowsheetBlock, MaterialFlowBasis  # type: ignore[import-untyped]
+from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
+from prommis.solvent_extraction.solvent_extraction import SolventExtraction  # type: ignore[import-untyped]
+from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
 from test_mscontactor_flows import (
     FluidStreamParameters,
     _assert_square_full_rank,
@@ -44,9 +44,10 @@ def _build(
     m.fs = FlowsheetBlock(dynamic=False)
     streams = {}
     for s, phase in PHASES.items():
+        mw_data = {j: stream_masses[j] for j in names[s] if stream_masses and j in stream_masses} or None
         props = FluidStreamParameters(
             phase=phase, components=list(names[s]), flow_basis=basis,
-            mw_data=stream_masses if s == ORG else None,
+            mw_data=mw_data,
         )
         m.fs.add_component(s + "_params", props)
         streams[s] = {
@@ -237,14 +238,16 @@ def test_alias_reaction_key_and_inversion() -> None:
     case = reacting()
     m, _, options = _build(case, PARTIAL)
     options["engine_phases"] = {AQ: "dense", ORG: "light"}
+    assert not isinstance(case.problem.phases, eq.Discover)
     options["problem"] = replace(case.problem, phases=[
         replace(phase, name=options["engine_phases"][phase.name]) for phase in case.problem.phases
     ])
     h = D1[5] + "_org"
-    for keys, error in [
+    bad_keys: list[tuple[dict[str | int, str | tuple[str, str]], str]] = [
         ({"transfer:water": D1[0]}, "Unknown reaction keys"),
         ({"HAc": h, "H2O": D1[5]}, "Conflicting reaction keys"),
-    ]:
+    ]
+    for keys, error in bad_keys:
         with pytest.raises(ValueError, match=error):
             adapt_mscontactor(m.fs.unit, reaction_keys=keys, **options)
     # Assign the organic H+ port to acid dissociation. The transfer must move
@@ -265,18 +268,20 @@ def test_species_refusals() -> None:
     water = D1[0]
     collision = _names(D1)
     collision[AQ][water] = collision[AQ].pop(D1[1] + "_aq")
-    for species, error in [
+    bad_species: list[tuple[Any, str]] = [
         ({**names, AQ: names[AQ] | {"duplicate": water}}, "one-to-one"),
         ({**names, AQ: water}, "mix flat and nested"),
         (names[AQ] | names[ORG], "one-to-one"),
         (collision, "Stage key collision"),
         ({**names, ORG: {**names[ORG], D1[1]: water, "water_org": D1[1]}}, "Common component"),
         ({**names, ORG: {k: v for k, v in names[ORG].items() if v != water}}, "declared support"),
-    ]:
+    ]
+    for species, error in bad_species:
         with pytest.raises(ValueError, match=error):
             mscontactor_reactions(case.problem, model=case.model, species=species)
+    assert not isinstance(case.problem.phases, eq.Discover)
     aq, org = case.problem.phases
-    restricted = replace(org, support=D1[1:], composition_guess=None)
+    restricted = eq.Phase(org.name, kind=org.kind, support=D1[1:])
     with pytest.raises(ValueError, match="declared support"):
         mscontactor_reactions(replace(case.problem, phases=[aq, restricted]), model=case.model, species=names)
     reaction = eq.Reaction({water: -1, D1[5]: 1, D1[6]: 1}, name="transfer:water", equilibrium_constant=1)
@@ -293,11 +298,31 @@ def test_species_refusals() -> None:
         adapt_mscontactor(m.fs.unit, **options)
 
 
+def test_equal_rounded_alias_molar_masses_accepted() -> None:
+    case = reacting()
+    water = D1[0]
+    m_ref, _, opts_ref = _build(case, (), stream_masses={water: 0.018})
+    ref = adapt_mscontactor(m_ref.fs.unit, **opts_ref)
+    _solve_coupled(m_ref)
+    ref_densities = [p.value(v) for v in ref.stages[0, 1].mass_density.values()]
+    for stream_mw, supplied_mw in (
+        ({water: 0.018, "water_org": 0.018}, None),
+        (None, {water: 0.018, "water_org": 0.018}),
+    ):
+        m, _, opts = _build(case, PARTIAL, stream_masses=stream_mw)
+        adapter = adapt_mscontactor(m.fs.unit, molar_masses=supplied_mw, **opts)
+        _solve_coupled(m)
+        densities = [p.value(v) for v in adapter.stages[0, 1].mass_density.values()]
+        np.testing.assert_allclose(densities, ref_densities, rtol=1e-9, atol=0)
+
+
 def test_aliased_stages_require_isothermal_fluids() -> None:
     case = reacting()
     m, _, options = _build(case, PARTIAL)
+    ref_state = case.problem.reactions[0].reference
+    assert ref_state is not None
     solid = eq.Solid(
-        "salt", formula={D1[2]: 1, D1[3]: 1}, reference=case.problem.reactions[0].reference,
+        "salt", formula={D1[2]: 1, D1[3]: 1}, reference=ref_state,
         molar_volume_m3_per_mol=1e-5, equilibrium_constant=1,
     )
     for extra in (
