@@ -1,4 +1,4 @@
-"""Isothermal vapor–liquid stages with free pure solids removed at the liquid port."""
+"""Vapor–liquid stages with free pure solids removed at the liquid port."""
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -10,10 +10,12 @@ from epcsaft import Mixture
 from epcsaft import equilibrium as eq
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
-from pyomo.environ import Block, Var, value  # type: ignore[import-untyped]
+from pyomo.environ import Block, Var, is_constant, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 
+from .._capabilities import supports_phase_enthalpy
 from ..block import EpcsaftBlock, EpcsaftBlockData
+from ..composition import magnitude
 from ..equilibrium import AMOUNT_RTOL, admits_trace, candidate_audit, require_candidates
 from ..properties import SATURATION_THRESHOLD, SaturationBranchError
 from .energy import _G1
@@ -29,8 +31,8 @@ def admit_solid(
         require_candidates(problem)
     if not problem.solids:
         return problem
-    if energy:
-        raise ValueError("Solid removal with energy=True needs qualified solid calorics")
+    if energy and (not supports_phase_enthalpy() or any(not s.calorics for s in problem.solids)):
+        raise ValueError("Solid removal with energy=True needs qualified solid calorics and Engine v10 phase_enthalpy")
     if not candidate_solids and len(problem.solids) != 1:
         raise ValueError("Solid removal requires exactly one solid")
     fluid = replace(problem, solids=[])
@@ -55,6 +57,55 @@ def admit_solid(
             if fsum(nu * charges[j] for j, nu in solid.formula.items() if nu) != 0:
                 raise ValueError("Solid formula must be charge neutral")
     return fluid
+
+
+SolidInlets = Mapping[tuple[Any, Any, str], Mapping[str, Any]]
+
+
+def solid_inlets(
+    unit: Any, model: Mixture, problem: eq.Problem, specs: SolidInlets | None, energy: bool,
+) -> dict[tuple[Any, Any], dict[str, tuple[Any, Any]]]:
+    """Validate before attachment. A pure solid's native H/n depends only on T and P."""
+    result: dict[tuple[Any, Any], dict[str, tuple[Any, Any]]] = {}
+    indices = {solid.name: i for i, solid in enumerate(problem.solids)}
+    if specs is not None and not isinstance(specs, Mapping):
+        raise ValueError("Incoming solids must map (time, element, solid name) to specifications")
+    for key, spec in (specs or {}).items():
+        if not isinstance(key, tuple) or len(key) != 3:
+            raise ValueError("Incoming solid keys must be (time, element, solid name)")
+        t, e, name = key
+        if t not in unit.flowsheet().time or e not in unit.elements or name not in indices:
+            raise ValueError(f"Unknown incoming solid or stage: {(t, e, name)}")
+        if not isinstance(spec, Mapping) or "flow" not in spec:
+            raise ValueError("Each incoming solid needs a flow")
+        flow = magnitude(spec["flow"], MOLAR_FLOW) * MOLAR_FLOW
+        if not isfinite(value(flow)) or value(flow) < 0:
+            raise ValueError("Incoming solid flow must be finite and nonnegative")
+        keys = set(spec)
+        if keys == {"flow"} and not energy:
+            h = 0 * u.W
+        elif energy and keys == {"flow", "enthalpy"}:
+            h = magnitude(spec["enthalpy"], u.W) * u.W
+        elif energy and keys in ({"flow", "temperature"}, {"flow", "temperature", "pressure"}):
+            temp = magnitude(spec["temperature"], u.K)
+            pressure = magnitude(spec.get("pressure", problem.P), u.Pa)
+            if any(not is_constant(x) or not isfinite(value(x)) or value(x) <= 0 for x in (temp, pressure)):
+                raise ValueError("Incoming solid temperature and pressure require positive finite numbers")
+            reference = eq.solve_equilibrium(model, replace(problem, T=value(temp), P=value(pressure)))
+            i = indices[name]
+            if not reference.success or not reference.solid_amounts[i] > 0:
+                raise ValueError(f"Incoming {name} must be present in the declared reference feed at T, P "
+                                 f"to derive molar enthalpy. Supply enthalpy directly. {reference.message}")
+            read = eq.derivative(model, reference, ("SolidEnthalpy", i), "temperature_k")
+            if read.value is None:
+                raise ValueError(str(read.diagnostic_message))
+            h = flow * (read.value / reference.solid_amounts[i]) * u.J / u.mol
+        else:
+            raise ValueError("Specify incoming solid flow, plus enthalpy or temperature only for energy=True")
+        if not isfinite(value(h)):
+            raise ValueError("Incoming solid enthalpy must be finite")
+        result.setdefault((t, e), {})[name] = flow, h
+    return result
 
 
 @contextmanager
@@ -167,6 +218,10 @@ def select_solid(block: Any) -> None:
     if trial.success:
         if _native_index(block, trial) <= SATURATION_THRESHOLD:
             stage.solid_removal.fix(0.0)
+            if stage.component("system_enthalpy") is not None:
+                # Keep the neutral salt reference even on the absent branch.
+                cfg.problem = replace(fluid, solids=cfg.solids)
+                cfg.candidate_solids = True  # ASL rejects Pinned(0). The scalar outlet stays fixed.
             return
     elif trial.topology_event != eq.TopologyEvent.PhaseDisappeared:
         raise ValueError("Solid-free equilibrium failed: " + trial.message)
@@ -227,7 +282,7 @@ def install_sinks(
         for j, native in names.items():
             removal = stage.solid_removal
             terms = [
-                nu * (removal[solid.name] if removal.is_indexed() else removal)
+                nu * ((removal[solid.name] if removal.is_indexed() else removal) - stage.solid_inflow[solid.name])
                 for solid in solids if (nu := solid.formula.get(native))
             ]
             if terms:
@@ -243,7 +298,10 @@ def install_sinks(
 def audit_solid(block: Any) -> dict[str, Any]:
     """Check the attached branch at the solution, without solving a suppressed split."""
     rows, cfg = block._equilibrium, block.config
-    if cfg.candidate_solids:
+    stage = block.parent_block()
+    if any(not isfinite(value(n)) or value(n) < 0 for n in stage.solid_inflow.values()):
+        return {"status": "failed", "message": "Invalid incoming solid flow"}
+    if stage.solid_removal.is_indexed():
         replay: dict[str, Any] = {"status": "failed"}
         try:
             block._check_charge()
@@ -260,7 +318,7 @@ def audit_solid(block: Any) -> dict[str, Any]:
         except (ValueError, RuntimeError) as error:
             replay["message"] = str(error)
         return replay
-    present = bool(rows.solids)
+    present = bool(rows.solids) and not cfg.candidate_solids
     removal = value(block.parent_block().solid_removal)
     report: dict[str, Any] = {
         "branch": "present" if present else "absent", "removal": removal, "replay": "not required",
@@ -277,6 +335,12 @@ def audit_solid(block: Any) -> dict[str, Any]:
             _compare(block, result, anchor=False)
             report["replay"] = "same"
         else:
+            if rows.solids:
+                # The v10 caloric record retains the solid reference, even when its outlet is fixed absent.
+                native = eq.solve_equilibrium(cfg.model, rows.problem_at_inputs(rows.problem))
+                if not native.success or native.solid_amounts[0] > 0:
+                    raise ValueError(f"Expected absent solid on replay: {native.message}")
+                report["replay"] = "same"
             phase = next(p.name for p in rows.problem.phases if p.kind == "liquid")
             liquid = {
                 cfg.species[j]: value(to_molar_flow(flow, j, cfg.outlet_molar_masses))

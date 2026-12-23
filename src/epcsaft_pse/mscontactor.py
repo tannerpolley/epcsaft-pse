@@ -38,7 +38,13 @@ from ._contactor.imposed_rows import (
     mscontactor_reactions,
     stage_reactions,
 )
-from ._contactor.solids import admit_solid, install_sinks, preserve_initialization
+from ._contactor.solids import (
+    SolidInlets,
+    admit_solid,
+    install_sinks,
+    preserve_initialization,
+    solid_inlets,
+)
 from ._contactor.stages import ContactorEquilibrium, assemble_stages, require_unstaged
 from ._contactor.streams import (
     Species,
@@ -83,6 +89,7 @@ def adapt_mscontactor(
     salt_domain: SaltDomain | None = None,
     energy: bool = False,
     candidate_solids: bool = False,
+    incoming_solids: SolidInlets | None = None,
     volume: Any = None,
     initial_holdup: Any = None,
     outlet_closure: Any = None,
@@ -113,7 +120,10 @@ def adapt_mscontactor(
     With ``energy=True``, the stage temperature is free and ``stage.heat_duty`` (W)
     is fixed at zero. Reactive LL routes upstream ``phase_enthalpy[stream]`` in W
     directly to the next stage. External reactive liquids must be fixed.
-    Isothermal VL accepts free solid candidates with ``candidate_solids=True``
+    Map incoming_solids[(time, element, name)] to flow (mol/s) and, for energy,
+    either enthalpy (W) or numeric temperature (K) and optional pressure (Pa,
+    default problem.P). Live Pyomo flows and enthalpies can link recycle ports.
+    VL accepts free solid candidates with ``candidate_solids=True``
     on Engines supporting v10 records.
     """
     if other := options.keys() - {
@@ -142,8 +152,12 @@ def adapt_mscontactor(
             raise ValueError("Fixed volume eliminates reaction extents and does not admit reaction_keys")
         if not problem.reactions and (counter_ion is not None or any(model.parameters.charge_numbers)):
             raise ValueError("Nonreactive fixed-volume stages require neutral species and no counter_ion")
+    if volume is not None and problem.solids:
+        raise ValueError("Solid removal requires steady stages")
     solids = problem.solids
+    full_problem = problem
     problem = admit_solid(problem, model=model, energy=energy, candidate_solids=candidate_solids)
+    inlets = solid_inlets(unit, model, full_problem, incoming_solids, energy)
     if candidate_solids:
         options["candidate_solids"] = True
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
@@ -213,6 +227,7 @@ def adapt_mscontactor(
             model=model,
             problem=problem,
             solids=solids,
+            inlets=inlets,
             streams=stream_pair,
             canonical_streams=canonical_streams,
             pressure_owner=pressure_owner,
