@@ -439,7 +439,21 @@ a diagnostic message when settling was attached. This check leaves the solved ph
 
 Stream names identify Engine phases unless mapped by `engine_phases` (or selected
 via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
-Engine IDs. Each shared species defaults its imposed interphase-transfer row to
+Engine IDs. A flat map must be one-to-one. For different names of a shared
+species, give each stream its own complete map, for example
+`species={"aqueous": {"H2O_aq": "water", "BuOH": "1-butanol"}, "organic": {"H2O_org": "water", "BuOH": "1-butanol"}}`.
+Each stream must cover its declared phase support exactly once. The adapter
+sums both water feeds into one Engine amount and binds the two outlets
+separately. Either alias can identify a species in `identity_component` or
+`counter_ion`. Keep `molar_masses` keyed by flowsheet name. Resolved molar masses of aliases
+of the same Engine species must agree to a relative tolerance of `1e-12`.
+Different names for a shared species are supported only in steady isothermal
+fluid–fluid stages without solids.
+
+IDAES handles same-name transfers. The heterogeneous package adds one
+`transfer:<Engine ID>` extent per shared species with different names, positive
+into the primary stream. These extents cannot be selected in `reaction_keys`.
+Each shared species defaults its imposed interphase-transfer row to
 the secondary stream. Optional `reaction_keys` maps reaction names to a
 participating flowsheet species or explicit `(stream, component)` pair; when an
 explicit pair claims a shared species' secondary port, transfer shifts to its
@@ -447,7 +461,9 @@ primary port, and omitted reactions select independent participating rows
 automatically. With disjoint component lists, IDAES needs
 `heterogeneous_reactions` at construction. Pass
 `mscontactor_reactions(problem, model=mixture, phases=phase_names, species=species, flow_basis=..., molar_masses=...)`,
-where `phase_names` maps Engine phases to property-package phases. IDAES retains
+where `phase_names` maps Engine phases to property-package phases. For this
+constructor, key nested `species` by Engine phase. For `adapt_mscontactor`,
+key it by stream, even when `engine_phases` renames the streams. IDAES retains
 its generation variables in that construction. Direct attachment to a contactor
 with common components substitutes those generation terms into its balances.
 

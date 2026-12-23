@@ -1,10 +1,68 @@
 """Stream and phase admission of liquid-liquid and vapor-liquid contactor stages."""
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from epcsaft import Mixture
 from epcsaft import equilibrium as eq
+
+type Species = Mapping[str, str] | Mapping[str, Mapping[str, str]]
+
+
+@dataclass
+class SpeciesMap:
+    names: dict[str, str]
+    by_stream: dict[str, dict[str, str]]
+    stage_key: dict[str, str]
+    stage_species: dict[str, str]
+
+    def require_fluid_only(self, *, unsupported: bool) -> None:
+        if unsupported and len(self.names) != len(self.stage_species):
+            raise ValueError(
+                "Phase-qualified aliased species are supported only for steady-state isothermal "
+                "fluid-fluid contactors without solids"
+            )
+
+
+def normalize_species(
+    species: Species | None, labels: Sequence[str], components: Sequence[str] | None,
+) -> SpeciesMap:
+    """Keep port names distinct and give each native species one stage coordinate."""
+    names: dict[str, str] = {}
+    by_stream: dict[str, dict[str, str]] = {}
+    if species is None:
+        names = {j: j for j in components or ()}
+    else:
+        for key, entry in species.items():
+            if isinstance(entry, str):
+                names[key] = entry
+            elif isinstance(entry, Mapping):
+                by_stream[key] = dict(entry)
+            else:
+                raise TypeError("Expected a component name or a component mapping in species")
+        if by_stream:
+            if names:
+                raise ValueError("Cannot mix flat and nested species mappings")
+            if set(by_stream) != set(labels):
+                raise ValueError(f"Nested species must map both {tuple(labels)}")
+            for stream, ports in by_stream.items():
+                if len(set(ports.values())) != len(ports):
+                    raise ValueError(f"{stream} components must map one-to-one onto Engine species")
+                for j, native in ports.items():
+                    if names.setdefault(j, native) != native:
+                        raise ValueError(f"Common component {j!r} must map to the same Engine species")
+        elif len(set(names.values())) != len(names):
+            raise ValueError("Map flowsheet components one-to-one onto Engine species")
+    counts = Counter(names.values())
+    if components is not None and set(counts) != set(components):
+        raise ValueError("The stream supports must cover all Engine species")
+    for native, count in counts.items():
+        if count > 1 and native in names and names[native] != native:
+            raise ValueError(f"Stage key collision: {native!r} maps to {names[native]!r}")
+    stage_key = {j: native if counts[native] > 1 else j for j, native in names.items()}
+    return SpeciesMap(names, by_stream, stage_key, {stage_key[j]: native for j, native in names.items()})
 
 
 def admit_unit(
@@ -68,22 +126,20 @@ def admit_phases(
     model: Mixture,
     declared_phases: Sequence[eq.Phase],
     streams: tuple[str, str],
-    species: Mapping[str, str] | None,
+    species: SpeciesMap,
     engine_phases: Mapping[str, str] | None,
     pressure: Any,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], str | None, tuple[str, str]]:
+) -> tuple[dict[str, str], dict[str, str], str | None, tuple[str, str]]:
     """Map streams, components and pressure ownership onto the declared Engine phases.
 
-    Returns (stream -> Engine phase, flowsheet component -> Engine ID, stream -> property-package phase,
+    Returns (stream -> Engine phase, stream -> property-package phase,
     pressure-owning stream or None, canonical (primary, secondary) stream order).
     """
     declared = {p.name: p for p in declared_phases}
     native_phase = dict(engine_phases) if engine_phases is not None else {s: s for s in streams}
     if set(native_phase) != set(streams) or set(native_phase.values()) != set(declared) or len(declared) != 2:
         raise ValueError("Map the streams one-to-one onto the two declared Engine phase names")
-    names = dict(species) if species is not None else {j: j for j in model.component_ids}
-    if len(names) != len(model.component_ids) or set(names.values()) != set(model.component_ids):
-        raise ValueError("Map flowsheet components one-to-one onto Engine species")
+    names = species.names
 
     charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
     for p in declared_phases:
@@ -138,6 +194,7 @@ def admit_phases(
                 )
         if (
             phase.support is None
+            or (species.by_stream and js != species.by_stream[s].keys())
             or len(js) != len(phase.support)
             or not js <= names.keys()
             or {names[j] for j in js} != set(phase.support)
@@ -151,4 +208,4 @@ def admit_phases(
         raise ValueError("The stream supports must cover all Engine species")
 
     ordered = sorted(streams, key=lambda s: (declared[native_phase[s]].kind != "liquid", native_phase[s]))
-    return native_phase, names, phases, pressure_owner, (ordered[0], ordered[1])
+    return native_phase, phases, pressure_owner, (ordered[0], ordered[1])

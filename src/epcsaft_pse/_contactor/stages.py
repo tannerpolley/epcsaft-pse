@@ -30,7 +30,7 @@ from .energy import (
 from .flows import from_molar_amount, stage_flows, to_molar_flow
 from .imposed_rows import Pair
 from .solids import audit_solid, select_solid, verify_anchor
-from .streams import fluid_phases
+from .streams import SpeciesMap, fluid_phases
 
 if TYPE_CHECKING:
 
@@ -152,10 +152,12 @@ class _StageEquilibriumData(EpcsaftBlockData):
 
 
 def _add_settling(
-    stage: Any, streams: tuple[str, str], outlets: Mapping[Pair, Any], masses: Mapping[str, float]
+    stage: Any, streams: tuple[str, str], outlets: Mapping[Pair, Any], masses: Mapping[str, float],
+    stage_key: Mapping[str, str],
 ) -> None:
     """Evaluate both liquid roots at outlet compositions without adding solver rows."""
     cfg = stage.equilibrium.config
+    masses = {stage_key[j]: mw for j, mw in masses.items()}
     stage.molar_density = Expression(streams)
     stage._missing_masses = sorted(cfg.species.keys() - masses.keys())
     if not stage._missing_masses:
@@ -164,7 +166,7 @@ def _add_settling(
     ions = {j for j, native in cfg.species.items() if charges[native]}
     for s, label in zip(streams, ("a", "o"), strict=True):
         flows = {
-            j: to_molar_flow(port, j, cfg.outlet_molar_masses)
+            stage_key[j]: to_molar_flow(port, stage_key[j], cfg.outlet_molar_masses)
             for (stream, j), port in outlets.items() if stream == s
         }
         model, species, ion = cfg.model, cfg.species, cfg.counter_ion
@@ -272,7 +274,7 @@ def assemble_stages(
     canonical_streams: tuple[str, str],
     pressure_owner: str | None,
     native_phase: Mapping[str, str],
-    names: dict[str, str],
+    mapping: SpeciesMap,
     phases: Mapping[str, str],
     molar_masses: Mapping[str, float] | None,
     settling_streams: tuple[str, str] | None,
@@ -286,6 +288,8 @@ def assemble_stages(
     options: Mapping[str, Any],
 ) -> Any:
     """Build and initialize the stage Block in the pressure-owning stream flow order."""
+    names, stage_key = mapping.names, mapping.stage_key
+    stage_masses = None if molar_masses is None else {stage_key[j]: mw for j, mw in molar_masses.items()}
     p_stream = pressure_owner if pressure_owner is not None else streams[0]
     other_p_stream = streams[1] if p_stream == streams[0] else streams[0]
     t_stream = canonical_streams[0] if energy else streams[0]
@@ -364,9 +368,9 @@ def assemble_stages(
                 stage_p = _bind_stage_state(stage, "pressure_specification", p_out, "pressure", p_spec)
                 _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
 
-        feed, outlets = stage_flows(states, phases, names, molar_masses)
+        feed, outlets = stage_flows(states, phases, names, molar_masses, stage_key)
         thermal = energy_outputs(stage, problem, native_phase) if energy else {}
-        imposed_map = {(native_phase[s], j): outlets[s, j] for s, j in imposed}
+        imposed_map = {(native_phase[s], stage_key[j]): outlets[s, j] for s, j in imposed}
         direct_outputs = (
             thermal
             if molar_masses is not None
@@ -378,23 +382,23 @@ def assemble_stages(
                 model=model,
                 problem=problem,
                 solids=solids,
-                species=names,
+                species=mapping.stage_species,
                 composition=feed,
-                counter_ion=counter_ion,
-                identity_component=identity_component,
+                counter_ion=stage_key.get(counter_ion, counter_ion) if counter_ion is not None else None,
+                identity_component=stage_key.get(identity_component, identity_component),
                 state={"temperature": stage_t, "pressure": stage_p},
                 outputs=direct_outputs,
                 imposed_mass_outlets=imposed_map if molar_masses is not None else None,
                 conserved_outlets={
-                    (native_phase[s], j): out for (s, j), out in outlets.items() if (s, j) not in imposed
+                    (native_phase[s], stage_key[j]): out for (s, j), out in outlets.items() if (s, j) not in imposed
                 },
-                outlet_molar_masses=molar_masses,
+                outlet_molar_masses=stage_masses,
                 **options,
             )
             stage.equilibrium.initialize()
         if settling_streams is not None:
             assert physical_masses is not None
-            _add_settling(stage, settling_streams, outlets, physical_masses)
+            _add_settling(stage, settling_streams, outlets, physical_masses, stage_key)
 
     if energy:
         close_stage_energy_balances(
