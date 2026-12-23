@@ -97,8 +97,11 @@ flowsheet units (pass ion_floor=None to leave bounds unchanged).
 
 The outputs density (mol/m³), molar_enthalpy (J/mol, requires thermochemistry)
 and ln_fugacity_coefficient (by flowsheet species) use the declared phase,
-liquid by default. For
-saturation_index, supply Engine solids and their neutral_reference and index the
+liquid by default. On Engines exposing the native dielectric row,
+`("bulk_relative_permittivity", None)` returns dimensionless bulk relative
+permittivity in both `exact` and `first_order` modes. The model must declare
+a permittivity law. Engine 0.2.2 raises `NotImplementedError` for this output.
+For saturation_index, supply Engine solids and their neutral_reference and index the
 output by solid name. Its natural-log convention equals the Engine's
 solid_saturation. The default derivatives="exact" supplies the full Hessian.
 Select derivatives="first_order" for a limited-memory solve. initialize() sets
@@ -205,11 +208,20 @@ not electroneutral, so passing them raises `ValueError`.
 - The adapter wraps `unit.initialize`. The wrapper first runs the read-only
   `check_activity_reference(unit)` and then calls WaterTAP's own `initialize`.
   For a frozen reference, call `refresh_activity_references(unit)` after a temperature change.
-- `permittivity=True` sets the MCAS `dielectric_constant` to the Engine's
-  `bulk_relative_permittivity` at the inlet (T, P, x), which is value-only
-  (Engine gap G2). This option still requires fixed temperature and explicit refresh. The unit needs its
-  own MCAS parameter block, and the adapter raises if any state outside the unit
-  shares it. `audit()` reports the point used.
+- With `permittivity=True`, Engines exposing the native row supply live bulk
+  permittivity to Born partitioning and Davies equations at each time point.
+  The inlet temperature, pressure and composition can vary independently across
+  time points, even with `locations=()`. The adapter leaves the shared MCAS
+  `dielectric_constant` unchanged. Free temperature requires live activity
+  references when adapting activities. Refreshing those references leaves
+  live permittivity alone. `audit()["permittivity"]` reports `mode="live"`
+  and `points[t]` with current `temperature` (K), `pressure` (Pa), Engine mole
+  fractions `x` and dimensionless `value`.
+- On Engine 0.2.2 the adapter sets a dedicated MCAS parameter block's
+  `dielectric_constant` from the first inlet. All inlet temperatures must be
+  fixed and equal. Call `refresh_activity_references(unit)` after changing
+  the inlet conditions. The audit reports `mode="value_only"`, the same four
+  point fields at the top level and the `original` dielectric constant.
 - `detach()` removes everything the adapter built, including MCAS properties it
   constructed on demand. It reactivates the MCAS rows and restores the bounds,
   `dielectric_constant` and `initialize`. The model then has WaterTAP's own
