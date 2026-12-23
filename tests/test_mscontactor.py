@@ -204,11 +204,13 @@ def test_organic_only_product_without_transfers() -> None:
     np.testing.assert_array_equal(matrix, [[1]])
 
 
-def prommis_extraction() -> tuple[Case, Any]:
+def prommis_extraction(*, high_loading: bool = False) -> tuple[Case, Any]:
     case = reacting()
     supports = {AQ: (D1[0], D1[2], D1[3], D1[5], D1[6]), ORG: (D1[1], D1[4])}
     phases = {AQ: "Aq", ORG: "Org"}
-    case.feed[D1[4]] = 0.01
+    case.feed[D1[4]] = 5.0 if high_loading else 0.01
+    if high_loading:
+        case.feed[D1[2]] = case.feed[D1[3]] = 0.001
     assert not isinstance(case.problem.phases, eq.Discover)
     declared = []
     for phase in case.problem.phases:
@@ -238,6 +240,56 @@ def prommis_extraction() -> tuple[Case, Any]:
             inlet.flow[j].fix(case.feed[j])
             outlet.flow[j].set_value(case.feed[j])
     return case, m
+
+
+def test_settled_flows_and_swelling() -> None:
+    case, m = contactor(1)
+    unit = m.fs.unit
+    unit.organic_inlet_state[0].temperature.fix(T)
+    unit.organic_inlet_state[0].pressure.fix(1e5)
+    adapter = attach(case, m, streams=(ORG, AQ))
+    solve(m)
+    stage = adapter.stages[0, 1]
+    direct = eq.solve_equilibrium(case.model, case.problem)
+    assert direct.success, direct.message
+    request = eq.SolvedStateActionRequest(
+        [eq.SolvedStateObservable(eq.SolvedStateObservableKind.PhaseVolume, i) for i in range(2)],
+        [eq.SolvedStateActionDirection(0.0, 0.0, [0.0] * len(D1), [])],
+    )
+    volumes = eq.solved_state_actions(eq.compile_problem(case.model, case.problem), direct, request).results
+    assert volumes[0].value is not None and volumes[1].value is not None
+    inlet_q = {}
+    for i, (s, flow) in enumerate(((AQ, stage.Q_a), (ORG, stage.Q_o))):
+        inlet = getattr(unit, s + "_inlet_state")[0]
+        rates = np.array([p.value(inlet.flow[j]) for j in D1])
+        inlet_state = case.model.state(T, P=1e5, x=list(rates / rates.sum()), phase="liquid")
+        inlet_q[s] = rates.sum() / inlet_state.molar_density
+        mw = np.dot(case.model.parameters.molar_masses, direct.phase_mole_fractions(i))
+        assert p.value(u.convert(stage.molar_density[s], u.mol / u.m**3)) == pytest.approx(
+            direct.molar_densities[i], rel=1e-10
+        )
+        assert p.value(u.convert(stage.mass_density[s], u.kg / u.m**3)) == pytest.approx(
+            mw * direct.molar_densities[i], rel=1e-10
+        )
+        assert p.value(u.convert(flow, u.m**3 / u.s)) == pytest.approx(volumes[i].value, rel=1e-10, abs=0)
+    assert p.value(stage.settled_oa) == pytest.approx(volumes[1].value / volumes[0].value, rel=1e-10)
+    assert p.value(stage.Q_o) > inlet_q[ORG]
+    assert p.value(stage.settled_oa) > inlet_q[ORG] / inlet_q[AQ]
+    assert adapter.audit()[0, 1]["settling"]["status"] == "passed"
+    adapter.require_light_organic()
+
+
+def test_high_acid_loading_inverts_settled_densities() -> None:
+    case, m = prommis_extraction(high_loading=True)
+    adapter = adapt_mscontactor(
+        m.fs.extraction, model=case.model, problem=case.problem, pressure=1e5, **case.options
+    )
+    solve(m)
+    report = adapter.audit()[0, 1]["settling"]
+    assert report["status"] == "inverted"
+    assert report["rho_o_kg_m3"] > report["rho_a_kg_m3"]
+    with pytest.raises(ValueError, match=r"Density inversion at stage .*rho_o=.* kg/m³ >= rho_a=.* kg/m³"):
+        adapter.require_light_organic()
 
 
 @pytest.mark.parametrize("with_state", [False, True])

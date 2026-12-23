@@ -13,11 +13,11 @@ from idaes.core import FlowDirection, ProcessBlock, declare_process_block_class 
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
-from pyomo.environ import Block, Constraint, value  # type: ignore[import-untyped]
+from pyomo.environ import Block, Constraint, Expression, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
-from ..block import EpcsaftBlockData
+from ..block import EpcsaftBlock, EpcsaftBlockData
 from ..equilibrium import AMOUNT_RTOL, EquilibriumRows, OutputKey
 from .energy import (
     close_stage_energy_balances,
@@ -142,9 +142,42 @@ class _StageEquilibriumData(EpcsaftBlockData):
                 "phase_sum_error_W": total - system,
                 "status": "same" if abs(total - system) <= 1e-12 * max(abs(system), sum(map(abs, enthalpies))) else "different",
             }
+        if stage.component("settled_oa") is not None:
+            result["settling"] = _settling_report(stage)
         if self.config.solids:
             result["solid"] = audit_solid(self)
         return result
+
+
+def _add_settling(
+    stage: Any, streams: tuple[str, str], outlets: Mapping[Pair, Any], masses: Mapping[str, float]
+) -> None:
+    """Evaluate both liquid roots at outlet compositions without adding solver rows."""
+    cfg = stage.equilibrium.config
+    stage.molar_density = Expression(streams)
+    stage.mass_density = Expression(streams)
+    for s, label in zip(streams, ("a", "o"), strict=True):
+        flows = {
+            j: to_molar_flow(port, j, cfg.outlet_molar_masses)
+            for (stream, j), port in outlets.items() if stream == s
+        }
+        prop = EpcsaftBlock(
+            model=cfg.model, state=cfg.state, species=cfg.species, phase="liquid",
+            composition={j: flows.get(j, 0 * u.mol / u.s) for j in cfg.species},
+            counter_ion=cfg.counter_ion, ion_floor=None, derivatives=cfg.derivatives, outputs={},
+        )
+        stage.add_component("liquid_" + label, prop)
+        stage.molar_density[s] = prop._property("density", None) * u.mol / u.m**3
+        total = sum(flows.values())
+        mass = sum(rate * masses[j] for j, rate in flows.items()) * u.kg / u.mol
+        stage.mass_density[s] = stage.molar_density[s] * mass / total
+        stage.add_component("Q_" + label, Expression(expr=total / stage.molar_density[s]))
+    stage.settled_oa = Expression(expr=stage.Q_o / stage.Q_a)
+
+
+def _settling_report(stage: Any) -> dict[str, Any]:
+    aq, org = (value(rho) for rho in stage.mass_density.values())
+    return {"status": "passed" if org < aq else "inverted", "rho_a_kg_m3": aq, "rho_o_kg_m3": org}
 
 
 @dataclass
@@ -156,6 +189,18 @@ class ContactorEquilibrium:
     def audit(self) -> dict[Any, dict[str, Any]]:
         """Return each native cold/stability audit and its conserved outlet comparisons (mol/s)."""
         return {index: stage.equilibrium.audit() for index, stage in self.stages.items()}
+
+    def require_light_organic(self) -> None:
+        """Reject inverted or equal settled densities after solving."""
+        for index, stage in self.stages.items():
+            if stage.component("settled_oa") is None:
+                continue
+            report = _settling_report(stage)
+            if report["status"] != "passed":
+                raise ValueError(
+                    f"Density inversion at stage {index}: rho_o={report['rho_o_kg_m3']} kg/m³ "
+                    f">= rho_a={report['rho_a_kg_m3']} kg/m³"
+                )
 
 
 def require_unstaged(unit: Any) -> None:
@@ -193,6 +238,8 @@ def assemble_stages(
     names: dict[str, str],
     phases: Mapping[str, str],
     molar_masses: Mapping[str, float] | None,
+    settling_streams: tuple[str, str] | None,
+    physical_masses: Mapping[str, float] | None,
     imposed: list[Pair],
     temperature: Any,
     pressure: Any,
@@ -308,6 +355,9 @@ def assemble_stages(
                 **options,
             )
             stage.equilibrium.initialize()
+        if settling_streams is not None:
+            assert physical_masses is not None
+            _add_settling(stage, settling_streams, outlets, physical_masses)
 
     if energy:
         close_stage_energy_balances(

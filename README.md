@@ -406,6 +406,18 @@ sweep. For states that expose derived flow expressions, initialize their
 underlying state variables; the stage equations bind the flow expressions
 directly.
 
+For two steady liquids identified by the stream or Engine phase names
+`aqueous` and `organic`, or by the explicit `aqueous=` and `organic=` stream
+arguments, each `stages.stages[t, e]` exposes Pyomo expressions
+`molar_density[stream]` (mol/m³), `mass_density[stream]` (kg/m³),
+`Q_a` and `Q_o` (m³/s), and `settled_oa` (Q_o/Q_a). The Engine evaluates
+liquid density at the stage temperature, pressure and outlet composition.
+Mass density uses the same species molar masses as mass-flow conversion.
+After solving, inspect `stages.audit()[t, e]["settling"]` for both mass
+densities and the ordering status. Call `stages.require_light_organic()`
+to raise a stage-specific error if organic density equals or exceeds aqueous
+density. This check leaves the solved phase identities and flows intact.
+
 Stream names identify Engine phases unless mapped by `engine_phases` (or selected
 via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
 Engine IDs. Each shared species defaults its imposed interphase-transfer row to
