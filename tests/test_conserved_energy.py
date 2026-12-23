@@ -1,4 +1,4 @@
-"""Design v3 S2c: the ``enthalpy="system"`` total-balance option and its read-only consumer audit.
+"""Conserved-package system and phase energy balances, consumer audit and exact Hessians.
 
 ``tests/data/mea`` holds, byte for byte, three Engine ``v0.2.2`` (commit 76feff4e) files:
 ``engine/data/reference/mea-nominally-unloaded/{parameters,request}.json`` and
@@ -11,10 +11,13 @@ the L+V reactive MEA record whose system enthalpy at R_Q0 is the Engine anchor H
 import hashlib
 import json
 import math
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import numpy as np
 import pyomo.environ as pe  # type: ignore[import-untyped]
 import pytest
 from carbonation_inputs import carbonation_model
@@ -29,20 +32,28 @@ from epcsaft import (
 )
 from epcsaft import equilibrium as eq
 from epcsaft.idaes import PropertyExternalFunction, asl_library
+from epcsaft.pynumero import EquilibriumPyomoNLP
 from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.models.unit_models import Heater, HeatExchanger, Separator  # type: ignore[import-untyped]
 from idaes.models.unit_models.separator import EnergySplittingType, SplittingType  # type: ignore[import-untyped]
+from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 from released_units import FLASH
 from test_conserved_properties import vlse
+from test_solver import _assert_same_engine
 
 from epcsaft_pse import (
     ConservedEquilibriumParameterBlock,
     EnthalpyBasisError,
     carbonation_sle,
     check_enthalpy_consumers,
+    get_coupled_cyipopt_solver,
 )
+from epcsaft_pse._capabilities import supports_phase_enthalpy
+from epcsaft_pse.examples._salt_inputs import CL, NA, halite_declaration
+from epcsaft_pse.examples.crystallizer import _halite_energy_balance
 
 DATA = Path(__file__).parent / "data" / "mea"
 SHA256 = {
@@ -197,9 +208,15 @@ def test_mea_record_reproduces_the_engine_anchor() -> None:
     assert direct_enthalpy(R_Q0[0]) == pytest.approx(H_ANCHOR, rel=1e-10, abs=0.0)
 
 
-def test_heater_duty_is_the_direct_system_enthalpy_change() -> None:
+@pytest.mark.parametrize("enthalpy", ["system", "phase"])
+def test_heater_duty_is_the_direct_system_enthalpy_change(enthalpy: str) -> None:
     T_out = 353.65
-    m = flowsheet(**mea_options())
+    options = mea_options() | {"enthalpy": enthalpy}
+    if enthalpy == "phase" and not supports_phase_enthalpy():
+        with pytest.raises(EnthalpyBasisError, match="requires Engine v10"):
+            flowsheet(**options)
+        return
+    m = flowsheet(**options)
     m.fs.heater = Heater(property_package=m.fs.params, has_phase_equilibrium=True)
     feed(m.fs.heater.inlet, R_Q0[0])
     m.fs.heater.outlet.temperature[0].fix(T_out)
@@ -209,9 +226,68 @@ def test_heater_duty_is_the_direct_system_enthalpy_change() -> None:
     pe.assert_optimal_termination(result)
     expected = direct_enthalpy(T_out) - direct_enthalpy(R_Q0[0])
     assert pe.value(m.fs.heater.heat_duty[0]) == pytest.approx(expected, rel=1e-8, abs=0.0)
-    assert pe.value(m.fs.heater.control_volume.properties_in[0].enth_flow) == pytest.approx(H_ANCHOR, rel=1e-10)
+    cv = m.fs.heater.control_volume
+    if enthalpy == "system":
+        assert pe.value(cv.properties_in[0].enth_flow) == pytest.approx(H_ANCHOR, rel=1e-10)
+    else:
+        model, target = mea_reference()
+        for state in (cv.properties_in[0], cv.properties_out[0]):
+            assert state.component("system_enthalpy") is None
+            assert state.component("enth_flow") is None
+            with pytest.raises(EnthalpyBasisError, match="enth_mol_phase"):
+                _ = state.enth_mol_phase
+            result = eq.solve_equilibrium(model, target((state.temperature.value, *R_Q0[1:])))
+            assert result.success, result.message
+            for i, p in enumerate(("Liq", "Vap")):
+                direct = eq.derivative(model, result, ("PhaseEnthalpy", i), "temperature_k")
+                assert direct.value is not None, direct.diagnostic_message
+                assert pe.value(state.enth_flow_phase[p]) == pytest.approx(direct.value, rel=1e-8)
     check_enthalpy_consumers(m)
     assert_units_consistent(m)
+
+
+def solve_with_exact_hessian(m: Any) -> None:
+    # A nonzero multiplier on every row exercises the equilibrium curvature even at feasibility.
+    m.objective = pe.Objective(expr=0)
+    split = EquilibriumPyomoNLP(m)
+    ordinary = PyomoNLP(m)
+    asl = split._asl
+    assert len({id(asl.eval_g.__self__), id(asl.eval_jac_g.__self__), id(asl._exact)}) == 3
+    duals = np.ones(split.n_constraints())
+    split.set_duals(duals)
+    ordinary.set_duals(duals)
+    with patch.object(asl._exact, "eval_hes_lag", wraps=asl._exact.eval_hes_lag) as hessian:
+        split.evaluate_objective()
+        split.evaluate_grad_objective()
+        split.evaluate_constraints()
+        split.evaluate_jacobian()
+        hessian.assert_not_called()
+        actual = split.evaluate_hessian_lag().toarray()
+        hessian.assert_called_once()
+    assert np.any(actual)
+    _assert_same_engine(actual, ordinary.evaluate_hessian_lag().toarray())
+    solver = get_coupled_cyipopt_solver(m, tol=1e-10, constr_viol_tol=1e-10)
+    assert solver.options.get("hessian_approximation", "exact") == "exact"
+    result, nlp = solver.solve(m, return_nlp=True)
+    pe.assert_optimal_termination(result)
+    assert isinstance(nlp, EquilibriumPyomoNLP)
+
+
+def test_conserved_system_enthalpy_uses_split_exact_hessian() -> None:
+    m = flowsheet(**mea_options())
+    m.fs.heater = heater = Heater(property_package=m.fs.params, has_phase_equilibrium=True)
+    feed(heater.inlet, R_Q0[0])
+    heater.heat_duty.fix(direct_enthalpy(353.65) - H_ANCHOR)
+    assert degrees_of_freedom(m) == 0
+    cv = heater.control_volume
+    cv.properties_in.initialize()
+    cv.properties_out.initialize()
+    # Ipopt also checks unscaled residuals. At 2.43 MW one double-precision step exceeds 1e-10 W.
+    for row in (cv.properties_in[0]._enthalpy_row, cv.properties_out[0]._enthalpy_row, cv.enthalpy_balances[0]):
+        iscale.constraint_scaling_transform(row, 1 / abs(H_ANCHOR))
+        iscale.unset_scaling_factor(row)
+    solve_with_exact_hessian(m)
+    assert pe.value(heater.outlet.temperature[0]) == pytest.approx(353.65, abs=1e-8)
 
 
 @needs_phase_outlet_map
@@ -269,13 +345,65 @@ def test_enthalpy_split_and_molar_enthalpy_consumers_are_refused() -> None:
 
 
 @pytest.mark.parametrize("package", ["li_bicarbonate", "carbonation"])
-def test_records_without_thermochemistry_refuse_the_option(package: str) -> None:
+@pytest.mark.parametrize("enthalpy", ["system", "phase"])
+def test_records_without_thermochemistry_refuse_the_option(package: str, enthalpy: str) -> None:
     if package == "li_bicarbonate":
         options = vlse(293.15, 5e5)
     else:
         options = carbonation_sle(*carbonation_model(), temperature=343.15)
-    with pytest.raises(EnthalpyBasisError, match="missing_thermochemistry"):
-        flowsheet(**options | {"enthalpy": "system"})
+        if enthalpy == "phase" and supports_phase_enthalpy():
+            options["candidate_solids"] = True
+    reason = "requires Engine v10" if enthalpy == "phase" and not supports_phase_enthalpy() else "missing_thermochemistry"
+    with pytest.raises(EnthalpyBasisError, match=reason):
+        flowsheet(**options, enthalpy=enthalpy)
+
+
+def test_phase_enthalpy_refuses_the_saturation_guard() -> None:
+    options = carbonation_sle(*carbonation_model(), temperature=343.15)
+    if not supports_phase_enthalpy():
+        with pytest.raises(EnthalpyBasisError, match="requires Engine v10"):
+            flowsheet(**options, enthalpy="phase")
+        return
+    with pytest.raises(ValueError, match="candidate_solids=True"):
+        flowsheet(**options, enthalpy="phase")
+
+
+def test_halite_enthalpy_on_a_water_basis_with_and_without_precipitation() -> None:
+    reference = pe.ConcreteModel()
+    _halite_energy_balance(reference)
+    cfg = reference.halite.config
+    mw = cfg.model.parameters.molar_masses[0]
+    options = {
+        "model": cfg.model,
+        "problem": replace(cfg.problem, T=330, P=11000, **halite_declaration(version=2, calorics=True)),
+        "inventories": {"W": {WATER: 1}, "Na": {NA: 1, "halite": 1}},
+        "engine_controls": ("W", "Na"),
+        "feed_matrix": {WATER: [1, 0], NA: [0, 1], CL: [0, 1]},
+        "phases": {"brine": "Liq", "halite": "Sol"},
+        "water_basis": ("W", mw), "candidate_solids": True, "enthalpy": "phase",
+    }
+    if not supports_phase_enthalpy():
+        with pytest.raises(EnthalpyBasisError, match="requires Engine v10"):
+            flowsheet(**options)
+        return
+    m = flowsheet(**options)
+    params = m.fs.params
+    m.fs.split = params.build_state_block([0], has_phase_equilibrium=True, defined_state=True)
+    m.fs.total = params.build_state_block([0], has_phase_equilibrium=False, defined_state=True)
+    split, total = m.fs.split[0], m.fs.total[0]
+    with pytest.raises(EnthalpyBasisError, match="enth_flow_phase"):
+        _ = total.enth_flow_phase
+    assert total.flow_mol_comp["W"].lb > 0
+    for salt in (8.0, 1.0):
+        for state in (split, total):
+            state.flow_mol_comp["W"].fix(0.7 / mw)  # 0.7 kg water/s exercises the flow conversion
+            state.flow_mol_comp["Na"].fix(0.7 * salt)
+            state.initialize_state()
+        assert split.audit()["cold"]["status"] == "same"
+        assert (pe.value(split.enth_flow_phase["Sol"]) != 0) == (salt == 8.0)
+        assert pe.value(sum(split.enth_flow_phase.values())) == pytest.approx(total.enth_flow.value, rel=1e-12)
+    check_enthalpy_consumers(m)
+    assert_units_consistent(m)
 
 
 def test_li_bicarbonate_economizer_duty_is_unchanged() -> None:
