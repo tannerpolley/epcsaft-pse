@@ -480,17 +480,32 @@ class ConservedEquilibriumParameterData(PhysicalParameterBlock):
 
 
 class _ConservedStateBlock(StateBlock):
-    def initialize(self, state_args: Any = None, hold_state: bool = False, **kwargs: Any) -> Any:
-        """Fix the state, check charge and admission, choose each branch and seed the equilibrium."""
+    def _fix_and_seed(self, state_args: Any = None, *, keep_branch: bool = False) -> Any:
+        """Fix the state variables and run every state's checks and seeding. Returns the previous fixed flags."""
         if any(state.component("enth_flow") is not None for state in self.values()):
             check_enthalpy_consumers(self.model())
-        flags = fix_state_vars(self, state_args)
+        flags = {
+            (k, n, i): v[i].fixed for k in self for n, v in self[k].define_state_vars().items() for i in v
+        }
         try:
+            fix_state_vars(self, state_args)
             for state in self.values():
-                state.initialize_state()
+                state.initialize_state(keep_branch=keep_branch)
         except Exception:
             revert_state_vars(self, flags)
             raise
+        return flags
+
+    def fix_initialization_states(self) -> None:
+        """IDAES ``InitializerBase`` hook: ``initialize()``'s fixing, checks and seeding on the branch already active.
+
+        An initializer restores every active and fixed flag it found, so a branch chosen here would not survive it.
+        """
+        self._fix_and_seed(keep_branch=True)
+
+    def initialize(self, state_args: Any = None, hold_state: bool = False, **kwargs: Any) -> Any:
+        """Fix the state, check charge and admission, choose each branch and seed the equilibrium."""
+        flags = self._fix_and_seed(state_args)
         if hold_state:
             return flags
         self.release_state(flags)
@@ -504,7 +519,10 @@ class _ConservedStateBlock(StateBlock):
 class ConservedEquilibriumStateData(StateBlockData):
     """Inventory flows split into the Engine's equilibrium phases."""
 
-    precipitating = True
+    @property
+    def precipitating(self) -> bool:
+        """Whether the saturated branch is active. Read from the model, so restored flags cannot contradict it."""
+        return bool(self.equilibrium.active)
 
     def build(self) -> None:
         super().build()
@@ -702,8 +720,11 @@ class ConservedEquilibriumStateData(StateBlockData):
                     f"beyond {CHARGE_RTOL:g} × {scale:g}. A fixed feed must be electroneutral; it is never projected."
                 )
 
-    def initialize_state(self) -> None:
-        """Check charge, Engine-control support and admission, choose the branch and seed."""
+    def initialize_state(self, *, keep_branch: bool = False) -> None:
+        """Check charge, Engine-control support and admission, choose the branch and seed.
+
+        With ``keep_branch`` a state that needs the other branch raises SaturationBranchError instead of switching.
+        """
         self._check_charge()
         system = self.component("enth_flow") is not None
         if not (self.config.has_phase_equilibrium or system):
@@ -717,11 +738,19 @@ class ConservedEquilibriumStateData(StateBlockData):
         if not self.config.has_phase_equilibrium:
             return
         if params._guard:
-            self._select_branch(self.saturation_index() > SATURATION_THRESHOLD)
+            index = self.saturation_index()
+            precipitating = index > SATURATION_THRESHOLD
+            if keep_branch and precipitating != self.precipitating:
+                needed = "saturated" if precipitating else "undersaturated"
+                raise SaturationBranchError(
+                    f"{self.name}: saturation index {index:.6g} needs the {needed} branch, which is not active. "
+                    "IDAES initializers restore active flags and cannot switch it. Choose the branch first with "
+                    "the state's or unit's own initialize()."
+                )
+            self._select_branch(precipitating)
         self.seed_equilibrium()
 
     def _select_branch(self, precipitating: bool) -> None:
-        self.precipitating = precipitating
         solids = [pair for pair in self._pairs if pair[1] in self.params._solids]
         if precipitating:
             self.equilibrium.activate()
