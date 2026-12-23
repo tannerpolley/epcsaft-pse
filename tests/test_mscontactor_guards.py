@@ -1,0 +1,107 @@
+"""Finite third-liquid witnesses and packet-specific inlet qualification."""
+
+from dataclasses import asdict, replace
+from typing import Any
+
+import pyomo.environ as p  # type: ignore[import-untyped]
+import pytest
+from epcsaft import Mixture, Parameters
+from epcsaft import equilibrium as eq
+from epcsaft.parameters import document_mapping
+from equilibrium_cases import D1, T, reacting
+from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.models.unit_models import MSContactor  # type: ignore[import-untyped]
+from test_mscontactor import attach, contactor
+
+from epcsaft_pse import (
+    SaltDomain,
+    adapt_mscontactor,
+    check_salt_domain,
+    check_third_phase,
+)
+from epcsaft_pse.examples.reactive_sx import AQ, ORG, StreamParameters
+
+WATER, BUTANOL, NA, ACETATE, ACID, H, OH = D1
+
+
+def split_case(water: float, butanol: float) -> Any:
+    # Confine acid to the first liquid and water to the second. Only butanol transfers.
+    document = document_mapping(reacting().model.parameters)
+    model = Mixture(Parameters.from_mapping(document, components=[WATER, BUTANOL, ACID]))
+    feeds = {AQ: {BUTANOL: butanol, ACID: 1 - butanol}, ORG: {WATER: water, BUTANOL: 1 - water}}
+    m = p.ConcreteModel()
+    m.fs = FlowsheetBlock(dynamic=False)
+    streams = {}
+    phases = []
+    for s, amounts in feeds.items():
+        props = StreamParameters(phase=s.title(), components=tuple(amounts))
+        m.fs.add_component(s + "_params", props)
+        streams[s] = {"property_package": props, "has_energy_balance": False, "has_pressure_balance": False}
+        phases.append(eq.Phase(s, kind="liquid", support=tuple(amounts), composition_guess=amounts))
+    m.fs.unit = MSContactor(number_of_finite_elements=1, streams=streams)
+    for s, amounts in feeds.items():
+        inlet = getattr(m.fs.unit, s + "_inlet_state")[0]
+        for j, n in amounts.items():
+            inlet.flow[j].fix(n)
+    feed = {WATER: water, BUTANOL: 1 - water + butanol, ACID: 1 - butanol}
+    problem = eq.Problem(T=T, P=1e5, phases=phases, feed=eq.Amounts(feed))
+    return adapt_mscontactor(
+        m.fs.unit, model=model, problem=problem, identity_component=ACID, temperature=T, pressure=1e5,
+    )
+
+
+def test_third_phase() -> None:
+    refusal = r"stage .*1\), organic stream organic: third-phase instability .*resolved_descent.*TPD/RT=-"
+    with pytest.raises(ValueError, match=refusal):
+        split_case(0.55, 0.5)
+    adapter = split_case(0.55, 0.9)
+    check_third_phase(adapter)
+    stage = adapter.stages[0, 1]
+    outlet = stage.equilibrium.config.conserved_outlets[ORG, WATER]
+    outlet.set_value(2 * p.value(stage.equilibrium.outputs["phase_comp_amount", (ORG, BUTANOL)]))
+    with pytest.raises(ValueError, match=refusal):
+        check_third_phase(adapter)
+
+
+def test_ferric_chloride_domain() -> None:
+    domain = SaltDomain({"Fe": (2, 2.5), "Cl": (6, 7.5)}, (12, 15), (0, 0.5), "complex", "TBP")
+    for fe in (2, 2.25, 2.5):
+        assert check_salt_domain(
+            {"Fe": fe, "Cl": 3 * fe}, domain=domain, charges={"Fe": 3, "Cl": -1}, organic_loading=0.5,
+        ) == 6 * fe
+    for invalid in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="Fe"):
+            check_salt_domain(
+                {"Fe": invalid, "Cl": 6}, domain=domain, charges={"Fe": 3, "Cl": -1}, organic_loading=0.5,
+            )
+
+
+def test_inlet_domain() -> None:
+    case, m = contactor(1)
+    aq = m.fs.unit.aqueous_inlet_state[0]
+    org = m.fs.unit.organic_inlet_state[0]
+    # Redistribute water without changing the accepted stage inventory.
+    water = p.value(aq.flow[NA]) / (13.5 * case.model.parameters.molar_masses[0])
+    aq.flow[WATER].fix(water)
+    org.flow[WATER].fix(case.feed[WATER] - water)
+    ions = {NA: (12, 15), ACETATE: (12, 15), H: (0, 1), OH: (0, 1)}
+    domain = SaltDomain(ions, (12, 15), (0, 5), WATER, BUTANOL)
+    for bad, reason in [
+        (replace(domain, ion_molalities=ions | {NA: (0, 13)}), NA),
+        (replace(domain, ionic_strength=(12, 13)), "ionic strength"),
+        (replace(domain, organic_loading=(0, 4)), "organic loading"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            attach(case, m, salt_domain=bad)
+        assert not hasattr(m.fs.unit, "equilibrium_stages")
+    org.flow[BUTANOL].fix(0)
+    with pytest.raises(ValueError, match="organic carrier"):
+        attach(case, m, salt_domain=domain)
+    org.flow[BUTANOL].fix(case.feed[BUTANOL] - p.value(aq.flow[BUTANOL]))
+    document: Any = document_mapping(case.model.parameters)
+    record = document["materialization"][0]["domains"][0]
+    record["salt_domain"] = asdict(replace(domain, ionic_strength=(12, 13)))
+    packet = Mixture(Parameters.from_mapping(document, components=D1))
+    with pytest.raises(ValueError, match="ionic strength"):
+        attach(replace(case, model=packet), m)
+    attach(case, m, salt_domain=domain)

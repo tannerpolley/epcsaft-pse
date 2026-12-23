@@ -1,6 +1,9 @@
 """Process systems engineering interfaces for the ePC-SAFT Engine."""
 
 from ._contactor.dynamics import check_dynamic_contactor as check_dynamic_contactor
+from ._contactor.guards import SaltDomain as SaltDomain
+from ._contactor.guards import check_salt_domain as check_salt_domain
+from ._contactor.guards import check_third_phase as check_third_phase
 from ._contactor.solids import check_solid_branches as check_solid_branches
 from .adapters import adapt_generic as adapt_generic
 from .adapters import adapt_mcas as adapt_mcas
@@ -21,7 +24,6 @@ from .properties import EnthalpyBasisError as EnthalpyBasisError
 from .properties import SaturationBranchError as SaturationBranchError
 from .properties import carbonation_sle as carbonation_sle
 from .properties import check_enthalpy_consumers as check_enthalpy_consumers
-from .properties import check_salt_domain as check_salt_domain
 from .properties import check_saturation_branch as check_saturation_branch
 from .properties import salt_coordinate as salt_coordinate
 from .solver import get_coupled_cyipopt_solver as get_coupled_cyipopt_solver

@@ -451,6 +451,25 @@ density. The guard also raises if settling is unavailable or evaluation
 failed. The audit records these states as `unavailable` or `failed` with
 a diagnostic message when settling was attached. This check leaves the solved phase identities and flows intact.
 
+For identified liquid pairs, initialization tests the organic outlet at
+each stage temperature and pressure. Call `check_third_phase(stages)` again
+after solving. A resolved liquid split raises a stage-specific error with
+the dimensionless tangent-plane distance (TPD/RT). An undecided search or
+refused calculation also raises. A finite search without a witness cannot
+certify global stability. Restricted organic supports use a fixed-species
+split, retaining every positive trace amount.
+
+For a steady contact with two external feeds and no side feeds, pass
+`salt_domain=SaltDomain(...)` or put the same fields in a `salt_domain`
+mapping on a retained packet domain. Each declaration applies before
+stage construction. Use Engine component IDs and inclusive pairs of bounds.
+`ion_molalities` maps every aqueous ion to its mol/kg solvent interval.
+`ionic_strength` bounds half the sum of molality times squared charge
+in the same units. `solvent` defaults to water. `organic_loading` bounds
+the inlet mole ratio of `solute` to `carrier` in the organic stream.
+The scalar `check_salt_domain(salt)` keeps the carbonation limit of
+0–6 mol NaCl equivalent per kg water.
+
 Stream names identify Engine phases unless mapped by `engine_phases` (or selected
 via `streams` or `aqueous`/`organic`), and `species` maps flowsheet components to
 Engine IDs. A flat map must be one-to-one. For different names of a shared
