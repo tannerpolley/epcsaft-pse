@@ -91,8 +91,8 @@ def adapt_mscontactor(
 ) -> ContactorEquilibrium:
     """Attach equilibrium stages to an initialized MSContactor or PrOMMiS SolventExtraction.
 
-    For steady aqueous/organic contacts, supply salt_domain or declare a matching
-    salt_domain mapping on a packet domain. All declared limits apply at the inlets.
+    Steady aqueous/organic contacts check native packet salt bounds at the aqueous
+    inlet and any supplementary salt_domain limits before stage construction.
     Initialization checks the organic liquid for a third-liquid witness. Repeat
     check_third_phase(adapter) after solving. No witness is not a stability certificate.
 
@@ -172,16 +172,14 @@ def adapt_mscontactor(
         unit, stream_pair, model, names, molar_masses, settling=volume is None and settling_streams is not None
     )
     resolved_masses = physical_masses if unit.flow_basis == MaterialFlowBasis.mass else None
-    domains = packet_domains(model) if two_liquids else []
+    native_salt, domains = packet_domains(model) if two_liquids else (False, [])
     if salt_domain is not None:
         domains.append(salt_domain)
-    for domain in domains:
+    if native_salt or domains:
         if volume is not None or settling_streams is None or physical_masses is None:
             raise ValueError("Salt domain requires identified aqueous and organic steady liquid streams")
         admit_salt_domain(
-            unit, domain, settling_streams, phases, names,
-            dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True)),
-            physical_masses, resolved_masses,
+            unit, model, domains, settling_streams, phases, names, physical_masses, resolved_masses,
         )
     if volume is not None:
         if problem.reactions and resolved_masses is not None:

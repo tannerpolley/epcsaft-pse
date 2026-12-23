@@ -105,3 +105,42 @@ def test_inlet_domain() -> None:
     with pytest.raises(ValueError, match="ionic strength"):
         attach(replace(case, model=packet), m)
     attach(case, m, salt_domain=domain)
+
+
+def test_native_packet_inlet_domain() -> None:
+    case, m = contactor(1)
+    aq = m.fs.unit.aqueous_inlet_state[0]
+    org = m.fs.unit.organic_inlet_state[0]
+    water = p.value(aq.flow[NA]) / (13.5 * case.model.parameters.molar_masses[0])
+    aq.flow[WATER].fix(water)
+    org.flow[WATER].fix(case.feed[WATER] - water)
+    document: Any = document_mapping(case.model.parameters)
+    record = document["materialization"][0]["domains"][0]
+    record.update(
+        solvent=WATER, ionic_strength_solutes=[NA, ACETATE, H, OH],
+        ionic_strength_unit="mole / kilogram", solute_molality_unit="mole / kilogram",
+        ionic_strength_max=15, solute_molality_max={NA: 15},
+    )
+
+    def packet() -> Mixture:
+        return Mixture(Parameters.from_mapping(document, components=D1))
+
+    for limits, coordinate in [
+        ({"solute_molality_max": {NA: 13}}, f"{NA} solute_molality"),
+        ({"ionic_strength_max": 13}, "ionic_strength"),
+    ]:
+        saved = record.copy()
+        record.update(limits)
+        with pytest.raises(ValueError, match=rf"fs.unit, aqueous inlet .*{coordinate}=13.5 above packet bound 13 "):
+            attach(replace(case, model=packet()), m)
+        assert not hasattr(m.fs.unit, "equilibrium_stages")
+        record.update(saved)
+    record.update(organic_loading=(0, 4), solute=WATER, carrier=BUTANOL)
+    with pytest.raises(ValueError, match="organic loading"):
+        attach(replace(case, model=packet()), m)
+    assert not hasattr(m.fs.unit, "equilibrium_stages")
+    del record["organic_loading"]
+    qualified = packet()
+    with pytest.raises(ValueError, match="positive total aqueous flow"):
+        check_salt_domain({WATER: 0}, model=qualified, T=T, P=1e5)
+    attach(replace(case, model=qualified), m)

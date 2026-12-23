@@ -459,10 +459,15 @@ refused calculation also raises. A finite search without a witness cannot
 certify global stability. Restricted organic supports use a fixed-species
 split, retaining every positive trace amount.
 
-For a steady contact with two external feeds and no side feeds, pass
-`salt_domain=SaltDomain(...)` or put the same fields in a `salt_domain`
-mapping on a retained packet domain. Each declaration applies before
-stage construction. Use Engine component IDs and inclusive pairs of bounds.
+Before stage construction, steady two-liquid contacts with packet salt bounds
+require two external feeds and no side feeds. The adapter calls
+`Mixture.outside_domains` at the aqueous inlet mole fractions, temperature
+and pressure and refuses native `solute_molality` or `ionic_strength` violations.
+A packet domain can add `organic_loading`, `solute` and `carrier` for the organic feed.
+
+For additional limits, pass `salt_domain=SaltDomain(...)` or put the same
+fields in a `salt_domain` mapping on a retained packet domain.
+Use Engine component IDs and inclusive pairs of bounds.
 `ion_molalities` maps every aqueous ion to its mol/kg solvent interval.
 `ionic_strength` bounds half the sum of molality times squared charge
 in the same units. `solvent` defaults to water. `organic_loading` bounds

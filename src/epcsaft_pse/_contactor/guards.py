@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import fsum, isfinite
 from typing import Any
 
 from epcsaft import Mixture
@@ -27,11 +27,34 @@ class SaltDomain:
     solvent: str = "water"
 
 
+def _check_bound(basis: str, name: str, coordinate: float, bounds: tuple[float, float]) -> None:
+    low, high = bounds
+    if not 0 <= low <= coordinate <= high or not isfinite(high):
+        raise ValueError(f"{basis}: {name}={coordinate:g} outside packet domain [{low:g}, {high:g}]")
+
+
 def check_salt_domain(
     salt: Any, basis: str = "carbonation liquor", *, domain: SaltDomain | None = None,
     charges: Mapping[str, float] | None = None, organic_loading: float | None = None,
-) -> float:
-    """Check scalar NaCl or a packet's ion molalities and loading. Return molality or ionic strength."""
+    model: Mixture | None = None, T: float | None = None, P: float | None = None,
+) -> float | None:
+    """Return scalar molality or explicit ionic strength. With model, check aqueous amounts by ID."""
+    if model is not None:
+        if domain is not None or charges is not None or organic_loading is not None:
+            raise ValueError("Check native aqueous amounts separately from explicit molalities")
+        if not isinstance(salt, Mapping) or set(salt).difference(model.component_ids):
+            raise ValueError(f"{basis}: expected aqueous amounts keyed by Engine component ID")
+        amounts = [value(salt.get(j, 0.0)) for j in model.component_ids]
+        if any(not isfinite(n) or n < 0 for n in amounts) or (total := fsum(amounts)) <= 0:
+            raise ValueError(f"{basis}: require nonnegative finite flows and positive total aqueous flow")
+        for violation in model.outside_domains([n / total for n in amounts], T=T, P=P):
+            if violation.variable in ("solute_molality", "ionic_strength"):
+                raise ValueError(
+                    f"{basis}: {violation.solute} {violation.variable}={violation.value:.12g} "
+                    f"{violation.side} packet bound {violation.bound:.12g} {violation.unit} "
+                    f"({violation.packet}, {violation.domain_id})"
+                )
+        return None
     if domain is None:
         if charges is not None or organic_loading is not None:
             raise ValueError("Packet coordinates require a salt domain")
@@ -41,45 +64,55 @@ def check_salt_domain(
     if salt.keys() != domain.ion_molalities.keys() or salt.keys() != charges.keys():
         raise ValueError(f"{basis}: ion molalities, charges and packet bounds must cover the same ions")
 
-    def check(name: str, coordinate: float, bounds: tuple[float, float]) -> None:
-        low, high = bounds
-        if not 0 <= low <= coordinate <= high or not isfinite(high):
-            raise ValueError(f"{basis}: {name}={coordinate:g} outside packet domain [{low:g}, {high:g}]")
-
     strength = 0.0
     for ion, z in charges.items():
         if not isfinite(z) or not z or not float(z).is_integer():
             raise ValueError(f"{basis}: invalid charge for {ion}")
         m = value(salt[ion])
-        check(f"{ion} mol/kg", m, domain.ion_molalities[ion])
+        _check_bound(basis, f"{ion} mol/kg", m, domain.ion_molalities[ion])
         strength += 0.5 * m * z**2
-    check("ionic strength mol/kg", strength, domain.ionic_strength)
-    check("organic loading mol/mol", value(organic_loading), domain.organic_loading)
+    _check_bound(basis, "ionic strength mol/kg", strength, domain.ionic_strength)
+    _check_bound(basis, "organic loading mol/mol", value(organic_loading), domain.organic_loading)
     return strength
 
 
-def packet_domains(model: Mixture) -> list[SaltDomain]:
-    """Read explicit salt_domain records on the retained document and packet domains."""
+@dataclass(frozen=True)
+class _Loading:
+    organic_loading: tuple[float, float]
+    solute: str
+    carrier: str
+
+
+def packet_domains(model: Mixture) -> tuple[bool, list[SaltDomain | _Loading]]:
+    """Detect native salt coordinates and collect supplementary loading declarations."""
     try:
         document: Any = document_mapping(model.parameters)
     except ValueError:
         # Models constructed directly from native arrays have no packet metadata.
-        return []
-    return [
-        SaltDomain(**record["salt_domain"])
-        for source in [document, *document.get("materialization", [])]
-        for record in source.get("domains", [])
-        if "salt_domain" in record
-    ]
+        return False, []
+    native = False
+    domains: list[SaltDomain | _Loading] = []
+    for source in [document, *document.get("materialization", [])]:
+        for record in source.get("domains", []):
+            if any(f"{field}_{side}" in record for field in ("solute_molality", "ionic_strength")
+                   for side in ("min", "max")):
+                native = True
+            if "salt_domain" in record:
+                fields = record["salt_domain"]
+                domains.append(SaltDomain(**fields) if "ion_molalities" in fields else _Loading(**fields))
+            if "organic_loading" in record:
+                domains.append(_Loading(record["organic_loading"], record["solute"], record["carrier"]))
+    return native, domains
 
 
 def admit_salt_domain(
-    unit: Any, domain: SaltDomain, streams: tuple[str, str], phases: Mapping[str, str],
-    names: Mapping[str, str], charges: Mapping[str, float], masses: Mapping[str, float],
-    flow_masses: Mapping[str, float] | None,
+    unit: Any, model: Mixture, domains: list[SaltDomain | _Loading],
+    streams: tuple[str, str], phases: Mapping[str, str],
+    names: Mapping[str, str], masses: Mapping[str, float], flow_masses: Mapping[str, float] | None,
 ) -> None:
     """Check external inlet coordinates before constructing any equilibrium stage."""
     aq, org = streams
+    charges = dict(zip(model.component_ids, model.parameters.charge_numbers, strict=True))
     for t in unit.flowsheet().time:
         feed: dict[str, dict[str, float]] = {}
         for s in streams:
@@ -90,20 +123,33 @@ def admit_salt_domain(
                 names[j]: value(to_molar_flow(state.get_material_flow_terms(phases[s], j), j, flow_masses))
                 for j in state.component_list
             }
-        try:
-            mw = next(masses[j] for j in getattr(unit, aq).component_list if names[j] == domain.solvent)
-            kg = feed[aq][domain.solvent] * mw
-            carrier = feed[org][domain.carrier]
-            solute = feed[org][domain.solute]
-        except (KeyError, StopIteration) as error:
-            raise ValueError("Missing packet solvent, solvent mass, organic solute or carrier") from error
-        if not (isfinite(kg) and kg > 0 and isfinite(carrier) and carrier > 0):
-            raise ValueError("Salt domain requires positive finite solvent and organic carrier flows")
-        ions = {j: charges[j] for j in feed[aq] if charges[j]}
-        check_salt_domain(
-            {j: feed[aq][j] / kg for j in ions}, f"MSContactor inlet at {t}", domain=domain,
-            charges=ions, organic_loading=solute / carrier,
-        )
+        inlet = getattr(unit, aq + "_inlet_state")[t]
+        basis = f"{unit.name}, {aq} inlet at {t}"
+        check_salt_domain(feed[aq], basis, model=model, T=value(inlet.temperature), P=value(inlet.pressure))
+        for domain in domains:
+            try:
+                carrier = feed[org][domain.carrier]
+                solute = feed[org][domain.solute]
+            except KeyError as error:
+                raise ValueError(f"{unit.name}, {org}: missing organic solute or carrier") from error
+            if not (isfinite(carrier) and carrier > 0):
+                raise ValueError(f"{unit.name}, {org}: require positive finite organic carrier flow")
+            if isinstance(domain, _Loading):
+                _check_bound(f"{unit.name}, {org}", "organic loading mol/mol", solute / carrier,
+                             domain.organic_loading)
+                continue
+            try:
+                mw = next(masses[j] for j in getattr(unit, aq).component_list if names[j] == domain.solvent)
+                kg = feed[aq][domain.solvent] * mw
+            except (KeyError, StopIteration) as error:
+                raise ValueError(f"{basis}: missing packet solvent or solvent mass") from error
+            if not (isfinite(kg) and kg > 0):
+                raise ValueError(f"{basis}: require positive finite solvent flow")
+            ions = {j: charges[j] for j in feed[aq] if charges[j]}
+            check_salt_domain(
+                {j: feed[aq][j] / kg for j in ions}, basis, domain=domain,
+                charges=ions, organic_loading=solute / carrier,
+            )
 
 
 def check_stage(stage: Any, index: Any) -> None:
@@ -136,7 +182,9 @@ def check_stage(stage: Any, index: Any) -> None:
                 f"{label}: third-phase instability ({report.descent}), "
                 f"TPD/RT={trial.quantities['tpd_over_rt']:.12g}: {report.message}"
             )
-    if report.descent == "undecided":
+    if report.descent == "undecided" or any(
+        report.trials[i].phase.kind == PhaseKind.Liquid for i in report.undecided
+    ):
         raise ValueError(f"{label}: third-phase stability undecided: {report.message}")
 
 
