@@ -808,6 +808,41 @@ minerals without a positive `V0`, and `database_file` for custom database
 provenance. Inspect `network.provenance` for source parameters, versions,
 reference conditions and conversion details.
 
+## Solid onset in square flowsheets
+
+Use `SolidOnsetBlock` for declared pure solids in one liquid. Supply a positive,
+charge-balanced feed in mol for every species. The example uses a mixed chloride
+mixture, 1 kg of water and a free KCl dose in mol.
+
+```python
+import pyomo.environ as p
+from epcsaft_pse import SolidOnsetBlock, solve_onset
+from epcsaft_pse.examples._salt_inputs import CL, K, NA, WATER, mixed_salt_declaration
+
+m = p.ConcreteModel()
+m.dose = p.Var(initialize=4, bounds=(1e-6, None))
+m.crystal = SolidOnsetBlock(
+    model=mixture, state={"temperature": 298.15, "pressure": 101325},
+    feed={WATER: 1 / mixture.parameters.molar_masses[0],
+          NA: 2 * m.dose, K: m.dose, CL: 3 * m.dose},
+    counter_ion=CL, **mixed_salt_declaration(),
+)
+m.target = p.Constraint(expr=m.crystal.solid_amount["sylvite"] == 2)
+result = solve_onset(m, method="exact")
+```
+
+Use a separate equality for a specification and leave solid amounts and
+saturation indices free. For a known feed, omit the target and fix the dose.
+The default Fischer–Burmeister continuation smooths precipitation and
+dissolution. Exact mode follows it with a fixed-branch solve. Each new solve
+releases those fixes. Check `result.converged` before using `result.solids`.
+When `result.regular` is false, local sensitivities can reflect the smoothed
+transition or a branch change. The stability gap is −ln(IAP/K).
+
+This module leaves fixed-branch contactors unchanged. It excludes optimization
+and liquid-split stability. Fluid onset requires the native P12 ASL phase-margin
+export tracked in [Engine #476](https://github.com/tannerpolley/epcsaft/issues/476).
+
 ## Coupled cyipopt solves
 
 Install native `cyipopt` and the PyNumero ASL library (`idaes get-extensions`) for
