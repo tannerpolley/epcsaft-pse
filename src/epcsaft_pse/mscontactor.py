@@ -34,9 +34,11 @@ from ._contactor.imposed_rows import (
 from ._contactor.solids import admit_solid, install_sinks, preserve_initialization
 from ._contactor.stages import ContactorEquilibrium, assemble_stages, require_unstaged
 from ._contactor.streams import (
+    Species,
     admit_phases,
     admit_unit,
     fluid_phases,
+    normalize_species,
 )
 
 __all__ = [
@@ -63,7 +65,7 @@ def adapt_mscontactor(
     aqueous: str | None = None,
     organic: str | None = None,
     streams: Sequence[str] | None = None,
-    species: Mapping[str, str] | None = None,
+    species: Species | None = None,
     engine_phases: Mapping[str, str] | None = None,
     molar_masses: Mapping[str, Any] | None = None,
     counter_ion: str | None = None,
@@ -87,9 +89,9 @@ def adapt_mscontactor(
     Without volume, admits steady-state liquid-liquid or vapor-liquid stages with molar or mass material-flow
     terms. Stream names identify Engine phases unless mapped explicitly by ``engine_phases``;
     select stream aliases via ``streams`` (or ``aqueous``/``organic``) or let a two-stream
-    contactor use its declared stream pair. Component aliases (flowsheet to Engine) apply to
-    both streams. Mass-flow streams map kg/s ↔ mol/s through declared physical species molar
-    masses (stream ``mw_comp``, ``molar_masses``, or Engine parameters in kg/mol).
+    contactor use its declared stream pair. Use a flat one-to-one species map or a component map per stream
+    for phase-qualified names in steady isothermal fluid-fluid stages. Mass-flow streams map
+    kg/s ↔ mol/s through declared physical species molar masses (stream ``mw_comp``, ``molar_masses``, or Engine parameters in kg/mol).
 
     With ``energy=True``, the stage temperature is free and ``stage.heat_duty`` (W)
     is fixed at zero. Reactive LL routes upstream ``phase_enthalpy[stream]`` in W
@@ -108,6 +110,9 @@ def adapt_mscontactor(
             f"Unsupported MSContactor equilibrium options: {sorted(other)}"
         )
     unit, stream_pair = admit_unit(unit, aqueous, organic, streams=streams)
+    mapping = normalize_species(species, stream_pair, model.component_ids)
+    mapping.require_fluid_only(unsupported=energy or volume is not None or bool(problem.solids) or candidate_solids)
+    names = mapping.names
     admit_flow_basis(unit, fixed_volume=volume is not None)
     require_unstaged(unit)
     if volume is None:
@@ -127,12 +132,12 @@ def adapt_mscontactor(
     declared_phases = admit_energy_phases(problem) if energy else fluid_phases(problem)
     if volume is not None and problem.reactions and all(p.kind == "liquid" for p in declared_phases):
         raise ValueError("Dynamic two-liquid stages require a nonreactive problem")
-    native_phase, names, phases, pressure_owner, canonical_streams = admit_phases(
+    native_phase, phases, pressure_owner, canonical_streams = admit_phases(
         unit,
         model=model,
         declared_phases=declared_phases,
         streams=stream_pair,
-        species=species,
+        species=mapping,
         engine_phases=engine_phases,
         pressure=pressure,
     )
@@ -184,7 +189,7 @@ def adapt_mscontactor(
             canonical_streams=canonical_streams,
             pressure_owner=pressure_owner,
             native_phase=native_phase,
-            names=names,
+            mapping=mapping,
             phases=phases,
             molar_masses=resolved_masses,
             settling_streams=settling_streams,

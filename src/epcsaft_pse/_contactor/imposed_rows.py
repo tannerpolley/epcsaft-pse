@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -14,7 +14,7 @@ from pyomo.environ import Block, Expression, Var  # type: ignore[import-untyped]
 
 from .flows import component_molar_masses
 from .solids import admit_solid
-from .streams import fluid_phases
+from .streams import Species, fluid_phases, normalize_species
 
 type Pair = tuple[str, str]  # Stream name, flowsheet component name
 _REACTION_MASS_RTOL = 1e-12
@@ -26,6 +26,7 @@ class _ReactionPackage:
     reaction_idx: tuple[str | int, ...]
     reaction_stoichiometry: dict[tuple[str | int, str, str], float]
     element_list: tuple[str, ...] = ()
+    transfers: dict[str | int, tuple[str, str, str, str]] = field(default_factory=dict)
 
     def build_reaction_block(self, *sets: Any, **kwargs: Any) -> Any:
         def declare(b: Any, *index: Any) -> None:
@@ -40,12 +41,14 @@ def mscontactor_reactions(
     model: Mixture | None = None,
     aqueous: str | None = None,
     phases: Mapping[str, str] | None = None,
-    species: Mapping[str, str] | None = None,
+    species: Species | None = None,
     flow_basis: Any = MaterialFlowBasis.molar,
     molar_masses: Mapping[str, Any] | None = None,
 ) -> _ReactionPackage:
     """Generate the IDAES heterogeneous reaction package for LL or VL stages.
 
+    A nested ``species`` map is keyed by Engine phase, then flowsheet component.
+    Shared species with distinct names receive a separate transfer extent.
     Pass the result as ``heterogeneous_reactions`` when constructing ``MSContactor``
     (or ``heterogeneous_reaction_package`` for ``SolventExtraction``) if IDAES needs a
     reaction package at construction. In ``MaterialFlowBasis.mass``, declared species molar
@@ -56,6 +59,9 @@ def mscontactor_reactions(
     """
     if flow_basis not in (MaterialFlowBasis.molar, MaterialFlowBasis.mass):
         raise ValueError(f"Unsupported flow_basis {flow_basis!r}; select MaterialFlowBasis.molar or mass")
+    labels = [] if isinstance(problem.phases, eq.Discover) else [p.name for p in problem.phases]
+    mapping = normalize_species(species, labels, model.component_ids if model is not None else None)
+    mapping.require_fluid_only(unsupported=bool(problem.solids))
     problem = admit_solid(problem, model=model)
     declared = fluid_phases(problem)
     supports = {p.name: tuple(p.support) for p in declared if p.support is not None}
@@ -71,23 +77,25 @@ def mscontactor_reactions(
         raise ValueError("Map the two declared Engine phases onto distinct property-package phase names")
 
     all_native = {c for sup in supports.values() for c in sup}
-    if species is not None:
-        if len(set(species.values())) != len(species) or not all_native <= set(species.values()):
-            raise ValueError("Map flowsheet components one-to-one onto Engine species")
-        if model is not None and (len(species) != len(model.component_ids) or set(species.values()) != set(model.component_ids)):
-            raise ValueError("Map flowsheet components one-to-one onto Engine species")
-        names_map = dict(species)
-    elif model is not None:
-        names_map = {c: c for c in model.component_ids}
-    else:
-        names_map = {c: c for c in sorted(all_native)}
-    inverse = {native: j for j, native in names_map.items()}
-
-    masses = (
-        component_molar_masses(model, names_map, molar_masses, required=True)
-        if flow_basis == MaterialFlowBasis.mass and problem.reactions
-        else None
-    )
+    names_map = mapping.names if species is not None or model is not None else {c: c for c in sorted(all_native)}
+    if not all_native <= set(names_map.values()):
+        raise ValueError("Map flowsheet components one-to-one onto Engine species")
+    inverse = {}
+    for phase, support in supports.items():
+        ports = mapping.by_stream.get(phase, names_map)
+        inverse[phase] = {native: j for j, native in ports.items() if native in support}
+        if mapping.by_stream and set(ports.values()) != set(support):
+            raise ValueError(f"{phase} components must map one-to-one onto its declared support")
+    secondary_phase = next(phase for phase in supports if phase != primary_phase)
+    first, second = inverse[primary_phase], inverse[secondary_phase]
+    carriers = second | first
+    aliases = {c for c in first.keys() & second.keys() if first[c] != second[c]}
+    masses = None
+    mass_reactions = flow_basis == MaterialFlowBasis.mass and bool(problem.reactions)
+    if mass_reactions or aliases:
+        masses = component_molar_masses(model, names_map, molar_masses, required=mass_reactions)
+        if not mass_reactions:
+            masses = None
 
     reactions: list[str | int] = []
     nu: dict[tuple[str | int, str, str], float] = {}
@@ -104,8 +112,8 @@ def mscontactor_reactions(
                 raise ValueError(f"Reaction {r!r} species {native!r} is not in any declared phase support")
         scale = 1.0
         if masses is not None:
-            dm = math.fsum(coeff * masses[inverse[native]] for native, coeff in active)
-            turnover = 0.5 * math.fsum(abs(coeff) * masses[inverse[native]] for native, coeff in active)
+            dm = math.fsum(coeff * masses[carriers[native]] for native, coeff in active)
+            turnover = 0.5 * math.fsum(abs(coeff) * masses[carriers[native]] for native, coeff in active)
             if abs(dm) > _REACTION_MASS_RTOL * turnover:
                 raise ValueError(
                     f"Reaction {r!r} stoichiometry does not conserve mass under declared molar masses "
@@ -114,12 +122,22 @@ def mscontactor_reactions(
                 )
             scale = turnover
         for native, coeff in active:
-            carriers = [p_name for p_name, sup in supports.items() if native in sup]
-            target = primary_phase if primary_phase in carriers else carriers[0]
-            j = inverse[native]
+            target = primary_phase if native in first else secondary_phase
+            j = inverse[target][native]
             weight = coeff if masses is None else (coeff * masses[j] / scale)
             nu[r, phase_names[target], j] = weight
-    return _ReactionPackage(tuple(reactions), nu)
+    transfers: dict[str | int, tuple[str, str, str, str]] = {}
+    for native in model.component_ids if model is not None else supports[primary_phase]:
+        if native not in aliases:
+            continue
+        r = f"transfer:{native}"
+        if r in reactions:
+            raise ValueError(f"Transfer name {r!r} collides with a reaction name")
+        a, b = phase_names[primary_phase], phase_names[secondary_phase]
+        transfers[r] = (a, first[native], b, second[native])
+        nu[r, a, first[native]] = 1.0
+        nu[r, b, second[native]] = -1.0
+    return _ReactionPackage((*reactions, *transfers), nu, transfers=transfers)
 
 
 def _canonical_streams(unit: Any, streams: tuple[str, str], phases: Mapping[str, str]) -> tuple[str, str]:
@@ -149,6 +167,7 @@ def _imposed_rows(
     *,
     canonical_streams: tuple[str, str] | None = None,
     component_order: Sequence[str] | None = None,
+    species: Mapping[str, str] | None = None,
     molar_masses: Mapping[str, float] | None = None,
 ) -> tuple[list[Pair], np.ndarray]:
     primary, secondary = (
@@ -156,11 +175,14 @@ def _imposed_rows(
     )
     ids = {s: set(getattr(unit, s).component_list) for s in streams}
     common = ids[primary] & ids[secondary]
-    transfers = list(unit.stream_component_interactions)
-    if {j for _, _, j in transfers} != common:
+    transfers = [(a, b, j, j) for a, b, j in unit.stream_component_interactions]
+    if {j for _, _, j, _ in transfers} != common:
         raise ValueError("MSContactor transfer terms must match all common species")
     nu = package.reaction_stoichiometry
-    reactions = package.reaction_idx
+    by_phase = {p: s for s, p in phases.items()}
+    transfers.extend((by_phase[a], by_phase[b], j, k) for a, j, b, k in package.transfers.values())
+    reactions = [r for r in package.reaction_idx if r not in package.transfers]
+    names = species if species is not None else {j: j for j in ids[primary] | ids[secondary]}
     if extra := keys.keys() - set(reactions):
         raise ValueError(f"Unknown reaction keys {extra}")
 
@@ -176,7 +198,7 @@ def _imposed_rows(
     def build_row(s: str, j: str, *, molar_projection: bool = False) -> np.ndarray:
         mw_scale = (1.0 / molar_masses[j]) if (molar_projection and molar_masses is not None) else 1.0
         return np.array(
-            [(int(s == first) - int(s == second)) * (j == k) for first, second, k in transfers]
+            [int((s, j) == (a, k)) - int((s, j) == (b, other)) for a, b, k, other in transfers]
             + [float(nu.get((r, phases[s], j), 0.0)) * mw_scale for r in reactions],
             dtype=float,
         )
@@ -217,20 +239,24 @@ def _imposed_rows(
         explicit_used.add(pair)
         explicit_chosen[r] = pair
 
+    other_port = {j: j for j in common}
+    for _, j, _, k in package.transfers.values():
+        other_port[k] = j
     transfer_pairs: list[Pair] = []
-    for j in order:
-        if j not in common:
+    for k in order:
+        if k not in other_port:
             continue
-        default_pair = (secondary, j)
-        if default_pair not in explicit_used:
-            transfer_pairs.append(default_pair)
-        else:
-            alt_pair = (primary, j)
-            if alt_pair in explicit_used:
+        pair = (secondary, k)
+        if pair in explicit_used:
+            pair = (primary, other_port[k])
+            if pair in explicit_used:
                 raise ValueError(
-                    f"Conflicting reaction keys on shared species {j!r}: interphase transfer requires one port"
+                    f"Conflicting reaction keys on shared species {names[k]!r}: interphase transfer requires one port"
                 )
-            transfer_pairs.append(alt_pair)
+        transfer_pairs.append(pair)
+
+    def coefficients(r: str | int, j: str) -> list[float]:
+        return [nu.get((r, phases[s], k), 0.0) for s, k in all_pairs if names[k] == names[j]]
 
     used: set[Pair] = set(transfer_pairs) | explicit_used
     basis: list[np.ndarray] = []
@@ -257,7 +283,7 @@ def _imposed_rows(
             if nrm <= _PIVOT_TOL:
                 continue
             _, j = pair
-            net = sum(float(nu.get((r, phases[st], j), 0.0)) for st in streams)
+            net = sum(coefficients(r, j))
             tier = 0 if net > 0 else (1 if net != 0 else 2)
             scored.append((tier, -nrm, idx, pair, proj / nrm))
         if not scored:
@@ -279,8 +305,13 @@ def _imposed_rows(
     for r in reactions:
         if r in keys:
             _, j = chosen[r]
-            if not any(nu.get((r, phases[st], j), 0.0) != 0.0 for st in streams):
+            if not any(coefficients(r, j)):
                 raise ValueError(f"Reaction key {j} does not participate in {r}")
+    if package.transfers:
+        # Report transfer columns in the same native order as the imposed rows,
+        # independent of which transfers IDAES represents as heterogeneous extents.
+        columns = {names[j]: i for i, (_, _, j, _) in enumerate(transfers)}
+        matrix = matrix[:, [columns[names[j]] for _, j in transfer_pairs] + list(range(len(transfers), total_cols))]
     return imposed, matrix
 
 
@@ -291,7 +322,7 @@ def _compatible_package(
     phases: Mapping[str, str],
     component_sets: Mapping[str, set[str]],
 ) -> bool:
-    if existing.reaction_idx != expected.reaction_idx:
+    if existing.reaction_idx != expected.reaction_idx or existing.transfers != expected.transfers:
         return False
     valid_pairs = {(phases[s], j) for s in streams for j in component_sets[s]}
     if any(
@@ -328,7 +359,7 @@ def stage_reactions(
         problem,
         model=model,
         phases=physical_phases,
-        species=names,
+        species={native_phase[s]: {j: names[j] for j in getattr(unit, s).component_list} for s in streams},
         flow_basis=unit.flow_basis,
         molar_masses=molar_masses,
     )
@@ -342,8 +373,7 @@ def stage_reactions(
         package = existing
     else:
         package = generated
-    inverse = {native: j for j, native in names.items()}
-    component_order = [inverse[c] for c in model.component_ids]
+    component_order = [j for c in model.component_ids for j, native in names.items() if native == c]
     imposed, matrix = _imposed_rows(
         unit,
         package,
@@ -352,6 +382,7 @@ def stage_reactions(
         reaction_keys,
         canonical_streams=canonical_streams,
         component_order=component_order,
+        species=names,
         molar_masses=molar_masses,
     )
     return package, imposed, matrix

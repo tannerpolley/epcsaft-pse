@@ -1,6 +1,7 @@
 """Flow basis of the stage: each native record holds one second of molar flows."""
 
 import math
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -83,9 +84,16 @@ def component_molar_masses(
     )
     resolved: dict[str, float] = {}
     streams_mw = stream_masses or {}
+    counts = Counter(names.values())
+    alias_masses: dict[str, list[float]] = {}
     for j, native in names.items():
         sup_val = parse_molar_mass(j, supplied[j]) if supplied is not None and j in supplied else None
         stm_val = streams_mw.get(j)
+        if counts[native] > 1:
+            values = alias_masses.setdefault(native, [])
+            values.extend(m for m in (stm_val, sup_val, native_mw.get(native)) if m and m > 0 and math.isfinite(m))
+            if values and not math.isclose(min(values), max(values), rel_tol=1e-12):
+                raise ValueError(f"Conflicting molar masses for aliases of {native!r} (kg/mol): {values}")
         if stm_val is not None and sup_val is not None and not math.isclose(stm_val, sup_val, rel_tol=1e-12):
             raise ValueError(
                 f"Supplied molar_masses[{j!r}]={sup_val:g} kg/mol conflicts with stream mw_comp {stm_val:g} kg/mol"
@@ -126,7 +134,7 @@ def resolve_molar_masses(
                     )
                 stream_masses[j] = mw
     is_mass = unit.flow_basis == MaterialFlowBasis.mass
-    if not is_mass and not settling and supplied is None:
+    if not is_mass and not settling and supplied is None and len(names) == len(set(names.values())):
         return None
     masses = component_molar_masses(model, names, supplied, stream_masses=stream_masses, required=is_mass)
     return masses if is_mass or settling else None
@@ -154,15 +162,17 @@ def stage_flows(
     phases: Mapping[str, str],
     names: Mapping[str, str],
     molar_masses: Mapping[str, float] | None = None,
+    stage_key: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], Any]]:
     """Return the stage feed (inlet plus side, mol/s) and the outlet flow terms by (stream, component)."""
-    feed = dict.fromkeys(names, 0 * MOLAR_FLOW)
+    keys = stage_key if stage_key is not None else {j: j for j in names}
+    feed = dict.fromkeys(keys.values(), 0 * MOLAR_FLOW)
     outlets = {}
     for s, (inlet, outlet, side) in states.items():
         phase = phases[s]
         for j in outlet.component_list:
             for state in (inlet, side):
                 if state is not None:
-                    feed[j] += to_molar_flow(state.get_material_flow_terms(phase, j), j, molar_masses)
+                    feed[keys[j]] += to_molar_flow(state.get_material_flow_terms(phase, j), j, molar_masses)
             outlets[s, j] = outlet.get_material_flow_terms(phase, j)
     return feed, outlets
