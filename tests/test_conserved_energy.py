@@ -35,10 +35,12 @@ from epcsaft.idaes import PropertyExternalFunction, asl_library
 from epcsaft.pynumero import EquilibriumPyomoNLP
 from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
 from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
+from idaes.core.util.initialization import propagate_state  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
-from idaes.models.unit_models import Heater, HeatExchanger, Separator  # type: ignore[import-untyped]
+from idaes.models.unit_models import Flash, Heater, HeatExchanger, Separator  # type: ignore[import-untyped]
 from idaes.models.unit_models.separator import EnergySplittingType, SplittingType  # type: ignore[import-untyped]
 from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
+from pyomo.network import Arc  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 from released_units import FLASH
 from test_conserved_properties import vlse
@@ -52,7 +54,7 @@ from epcsaft_pse import (
     get_coupled_cyipopt_solver,
 )
 from epcsaft_pse._capabilities import supports_phase_enthalpy
-from epcsaft_pse.examples._salt_inputs import CL, NA, halite_declaration
+from epcsaft_pse.examples._salt_inputs import CL, NA, halite_declaration, packet_root
 from epcsaft_pse.examples.crystallizer import _halite_energy_balance
 
 DATA = Path(__file__).parent / "data" / "mea"
@@ -86,6 +88,16 @@ needs_phase_outlet_map = pytest.mark.xfail(
 )
 
 
+def shomate_intervals(calorics: dict[str, Any], species: tuple[str, ...]) -> list[list[IdealInterval]]:
+    p0, components = calorics["reference_pressure_pa"], calorics["components"]
+    intervals: list[list[IdealInterval]] = [[] for _ in species]
+    for name in (CO2, WATER):
+        lower, upper = components[name]["range_k"]
+        form = IdealShomate(tuple(components[name]["coefficients"]), components[name]["formation_enthalpy_j_per_mol"])
+        intervals[species.index(name)] = [IdealInterval(lower, upper, True, True, IdealCorrelation(form, p0))]
+    return intervals
+
+
 @cache
 def mea_reference() -> tuple[Mixture, Any]:
     """The Engine reference MEA model with its ideal calorics, and target(q, x), the declared L+V problem at q."""
@@ -101,11 +113,7 @@ def mea_reference() -> tuple[Mixture, Any]:
             family.update(c_shell=1.0, c_dielectric=1.0)
     calorics = json.loads((DATA / "ideal-calorics.json").read_text())
     p0, components = calorics["reference_pressure_pa"], calorics["components"]
-    intervals: list[list[IdealInterval]] = [[] for _ in MEA]
-    for name in (CO2, WATER):
-        lower, upper = components[name]["range_k"]
-        form = IdealShomate(tuple(components[name]["coefficients"]), components[name]["formation_enthalpy_j_per_mol"])
-        intervals[MEA.index(name)] = [IdealInterval(lower, upper, True, True, IdealCorrelation(form, p0))]
+    intervals = shomate_intervals(calorics, MEA)
     amine = components[AMINE]  # Cp(T) re-centred on the h = s = 0 anchor
     centre = amine["enthalpy_entropy_anchor_k"]
     shifted = [
@@ -292,8 +300,6 @@ def test_conserved_system_enthalpy_uses_split_exact_hessian() -> None:
 
 @needs_phase_outlet_map
 def test_pinned_ideal_separation_flash_passes_the_audit() -> None:
-    from idaes.models.unit_models import Flash  # type: ignore[import-untyped]
-
     m = flowsheet(**mea_options())
     m.fs.flash = Flash(
         property_package=m.fs.params,
@@ -404,6 +410,148 @@ def test_halite_enthalpy_on_a_water_basis_with_and_without_precipitation() -> No
         assert pe.value(sum(split.enth_flow_phase.values())) == pytest.approx(total.enth_flow.value, rel=1e-12)
     check_enthalpy_consumers(m)
     assert_units_consistent(m)
+
+
+def halite_vlse_options() -> dict[str, Any]:
+    """A wiring case with nonreactive CO2 and geometric-mean dispersion, not a calibrated brine model."""
+    species = (WATER, CO2, NA, CL)
+    document = json.loads((packet_root() / "held-2014-strategy2/2/parameters/parameters.json").read_text())
+    mea = json.loads((DATA / "parameters.json").read_text())
+    co2 = next(c for c in mea["components"] if c["component_id"] == CO2)
+    # Held uses no Born solvation. Keep only the pure PC-SAFT terms, with their source metadata.
+    co2["coefficients"] = [c for c in co2["coefficients"] if c["family"] != "solvation_factor"]
+    document["components"].append(co2)
+    for key in ("sources", "domains"):
+        document[key].extend(mea[key])
+    document["sources"].append({"source_id": "vlse-test", "citation": "Nonreactive CO2 acceptance case"})
+    for other in (WATER, NA, CL):
+        a, b = sorted((CO2, other))
+        document["pairs"].append({
+            "component_id_a": a, "component_id_b": b,
+            "coefficients": [{
+                "identity": f"pair/{a}/{b}/k_ij", "family": "k_ij",
+                "value": {"magnitude": 0, "unit": "dimensionless"},
+                "provenance": {"source_id": "vlse-test", "locator": "geometric-mean dispersion"},
+            }],
+        })
+    params = Parameters.from_mapping(document, components=species)
+    assert params.molar_masses is not None
+    mw = params.molar_masses[0]
+    assert mw is not None
+    calorics = json.loads((DATA / "ideal-calorics.json").read_text())
+    thermo = ThermochemistryRecord(calorics["reference_pressure_pa"], shomate_intervals(calorics, species))
+    # Halite dissolution and solid calorics establish the neutral NaCl enthalpy.
+    problem = eq.Problem(
+        T=325, P=2e5, row_tolerance=1e-10, topology_declared=True,
+        feed=eq.Amounts({WATER: 1 / mw, CO2: 1, NA: 8, CL: 8}),
+        phases=[
+            eq.Phase("L", kind="liquid", support=species, amount=eq.Free(), composition_guess=[0.8199, 0.0001, 0.09, 0.09]),
+            eq.Phase("V", kind="vapor", support=species[:2], amount=eq.Free(), composition_guess=[0.05, 0.95]),
+        ],
+        solids=halite_declaration(version=2, calorics=True)["solids"],
+        neutral_reference=eq.NeutralReference(
+            solvent=WATER, standard_molality_mol_per_kg=1, solute_molality_ratios={NA: 1, CL: 1, CO2: 1},
+        ),
+    )
+    return {
+        "model": Mixture(params, thermochemistry=thermo),
+        "problem": problem,
+        "inventories": {"W": {WATER: 1}, "CO2": {CO2: 1}, "NaCl": {NA: 1, "halite": 1}},
+        "engine_controls": ("W", "CO2", "NaCl"),
+        "feed_matrix": {WATER: [1, 0, 0], CO2: [0, 1, 0], NA: [0, 0, 1], CL: [0, 0, 1]},
+        "phases": {"L": "Liq", "V": "Vap", "halite": "Sol"},
+        "water_basis": ("W", mw), "identity_component": WATER, "enthalpy": "phase",
+    }
+
+
+def direct_vlse_enthalpies(state: Any) -> dict[str, float]:
+    """Solve on the actual mol/s feed, independently of the package's per-kg callback conversion."""
+    cfg = state.params.config
+    flows = state.flow_mol_comp.get_values()
+    feed = eq.Amounts({WATER: flows["W"], CO2: flows["CO2"], NA: flows["NaCl"], CL: flows["NaCl"]})
+    problem = replace(cfg.problem, T=state.temperature.value, P=state.pressure.value, feed=feed)
+    result = eq.solve_equilibrium(cfg.model, problem)
+    assert result.success, result.message
+    enthalpies = {}
+    for phase, obs in (("Liq", ("PhaseEnthalpy", 0)), ("Vap", ("PhaseEnthalpy", 1)), ("Sol", ("SolidEnthalpy", 0))):
+        direct = eq.derivative(cfg.model, result, obs, "temperature_k")
+        assert direct.value is not None, direct.diagnostic_message
+        enthalpies[phase] = direct.value
+    return enthalpies
+
+
+@pytest.mark.xfail(
+    not FLASH and supports_phase_enthalpy(), strict=True, raises=ValueError,
+    reason="IDAES 2.13.0 Flash has no phase_outlet_map",
+)
+def test_vlse_heat_exchanger_and_flash_close_phase_energy_with_exact_hessian() -> None:
+    options = halite_vlse_options()
+    if not supports_phase_enthalpy():
+        with pytest.raises(EnthalpyBasisError, match="requires Engine v10"):
+            flowsheet(**options)
+        return
+    m = flowsheet(**options)
+    params = m.fs.params
+    side = {"property_package": params, "has_phase_equilibrium": True}
+    m.fs.hx = hx = HeatExchanger(hot_side=side, cold_side=side)
+    m.fs.flash = flash = Flash(
+        property_package=params, ideal_separation=True,
+        phase_outlet_map={"Liq": "liq_outlet", "Vap": "vap_outlet", "Sol": "sol_outlet"},
+    )
+    m.fs.link = Arc(source=hx.cold_side_outlet, destination=flash.inlet)
+    pe.TransformationFactory("network.expand_arcs").apply_to(m)
+    for port, temperature, water_kg_s in ((hx.hot_side_inlet, 340, 0.8), (hx.cold_side_inlet, 315, 0.7)):
+        for k, amount in params.anchor.items():
+            port.flow_mol_comp[0, k].fix(water_kg_s * amount)
+        port.temperature.fix(temperature)
+        port.pressure.fix(params.config.problem.P)
+    hx.overall_heat_transfer_coefficient.fix(1000)
+    hx.area.fix(0.5)
+    flash.heat_duty.fix(0)
+    flash.deltaP.fix(0)
+    assert degrees_of_freedom(m) == 0
+    check_enthalpy_consumers(m)
+    assert_units_consistent(m)
+    hx.initialize()
+    propagate_state(m.fs.link)
+    flash.initialize()
+
+    # Apply the seeded scales to the equations themselves. Ipopt checks unscaled violations
+    # too, and the liquid enthalpy exceeds 10 MW, where one ulp already exceeds 1e-10 W.
+    cv = flash.control_volume
+    for unit in (hx.cold_side, hx.hot_side, cv):
+        for state in (unit.properties_in[0], unit.properties_out[0]):
+            for block in (state.equilibrium, state.density):
+                for row in block.output_constraints.values():
+                    iscale.constraint_scaling_transform(row, iscale.get_scaling_factor(row))
+                    iscale.unset_scaling_factor(row)
+        inlet = pe.value(sum(unit.properties_in[0].enth_flow_phase.values()))
+        iscale.constraint_scaling_transform(unit.enthalpy_balances[0], 1 / abs(inlet))
+    iscale.constraint_scaling_transform(hx.heat_transfer_equation[0], 1 / abs(pe.value(hx.heat_duty[0])))
+    solve_with_exact_hessian(m)
+
+    outlet = cv.properties_out[0]
+    for phase, expected in direct_vlse_enthalpies(outlet).items():
+        assert expected != 0
+        assert pe.value(outlet.enth_flow_phase[phase]) == pytest.approx(expected, rel=1e-8)
+    total = pe.value(sum(outlet.enth_flow_phase.values()))
+    system = PropertyExternalFunction(library=str(asl_library()), function="epcsaft_equilibrium_system_enthalpy")
+    controls = params.engine_controls_of(outlet.flow_mol_comp.get_values())
+    args = [outlet.temperature.value, outlet.pressure.value, *controls, *params.config.model.active_parameter_values]
+    assert total == pytest.approx(system.evaluate([*args, params.record]) * pe.value(outlet._basis), rel=1e-12)
+
+    duty = pe.value(hx.heat_duty[0])
+    assert duty > 0
+    for unit, sign in ((hx.cold_side, 1), (hx.hot_side, -1)):
+        h_in = sum(direct_vlse_enthalpies(unit.properties_in[0]).values())
+        h_out = sum(direct_vlse_enthalpies(unit.properties_out[0]).values())
+        assert duty == pytest.approx(sign * (h_out - h_in), rel=1e-8)
+    h_in = sum(direct_vlse_enthalpies(cv.properties_in[0]).values())
+    assert total - h_in == pytest.approx(pe.value(flash.heat_duty[0]), abs=1e-8 * abs(h_in))
+    for k in params.component_list:
+        split = sum(pe.value(port.flow_mol_comp[0, k]) for port in (flash.liq_outlet, flash.vap_outlet, flash.sol_outlet))
+        assert split == pytest.approx(pe.value(flash.inlet.flow_mol_comp[0, k]), rel=1e-10)
+    assert outlet.audit()["cold"]["status"] == "same"
 
 
 def test_li_bicarbonate_economizer_duty_is_unchanged() -> None:
