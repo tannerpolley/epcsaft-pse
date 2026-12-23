@@ -47,6 +47,10 @@ def check_salt_domain(
         amounts = [value(salt.get(j, 0.0)) for j in model.component_ids]
         if any(not isfinite(n) or n < 0 for n in amounts) or (total := fsum(amounts)) <= 0:
             raise ValueError(f"{basis}: require nonnegative finite flows and positive total aqueous flow")
+        for solvent in _native_solvents(model):
+            flow = value(salt.get(solvent, 0.0))
+            if not (isfinite(flow) and flow > 0):
+                raise ValueError(f"{basis}: require positive finite solvent flow ({solvent})")
         for violation in model.outside_domains([n / total for n in amounts], T=T, P=P):
             if violation.variable in ("solute_molality", "ionic_strength"):
                 raise ValueError(
@@ -83,6 +87,37 @@ class _Loading:
     carrier: str
 
 
+def _record_applies_to_model(record: Mapping[str, Any], component_ids: set[str], has_ions: bool) -> bool:
+    solvent = record.get("solvent")
+    if not isinstance(solvent, str) or solvent not in component_ids:
+        return False
+    for side in ("min", "max"):
+        bounds = record.get(f"solute_molality_{side}")
+        if isinstance(bounds, Mapping) and component_ids.intersection(bounds):
+            return True
+    if any(f"ionic_strength_{side}" in record for side in ("min", "max")):
+        solutes = record.get("ionic_strength_solutes")
+        return bool(component_ids.intersection(solutes)) if solutes is not None else has_ions
+    return False
+
+
+def _native_solvents(model: Mixture) -> tuple[str, ...]:
+    try:
+        document: Any = document_mapping(model.parameters)
+    except ValueError:
+        return ()
+    component_ids = set(model.component_ids)
+    has_ions = any(model.parameters.charge_numbers)
+    solvents: list[str] = []
+    for source in [document, *document.get("materialization", [])]:
+        for record in source.get("domains", []):
+            if _record_applies_to_model(record, component_ids, has_ions):
+                solvent = record["solvent"]
+                if solvent not in solvents:
+                    solvents.append(solvent)
+    return tuple(solvents)
+
+
 def packet_domains(model: Mixture) -> tuple[bool, list[SaltDomain | _Loading]]:
     """Detect native salt coordinates and collect supplementary loading declarations."""
     try:
@@ -90,12 +125,13 @@ def packet_domains(model: Mixture) -> tuple[bool, list[SaltDomain | _Loading]]:
     except ValueError:
         # Models constructed directly from native arrays have no packet metadata.
         return False, []
+    component_ids = set(model.component_ids)
+    has_ions = any(model.parameters.charge_numbers)
     native = False
     domains: list[SaltDomain | _Loading] = []
     for source in [document, *document.get("materialization", [])]:
         for record in source.get("domains", []):
-            if any(f"{field}_{side}" in record for field in ("solute_molality", "ionic_strength")
-                   for side in ("min", "max")):
+            if _record_applies_to_model(record, component_ids, has_ions):
                 native = True
             if "salt_domain" in record:
                 fields = record["salt_domain"]
@@ -123,9 +159,8 @@ def admit_salt_domain(
                 names[j]: value(to_molar_flow(state.get_material_flow_terms(phases[s], j), j, flow_masses))
                 for j in state.component_list
             }
-        inlet = getattr(unit, aq + "_inlet_state")[t]
         basis = f"{unit.name}, {aq} inlet at {t}"
-        check_salt_domain(feed[aq], basis, model=model, T=value(inlet.temperature), P=value(inlet.pressure))
+        check_salt_domain(feed[aq], basis, model=model)
         for domain in domains:
             try:
                 carrier = feed[org][domain.carrier]

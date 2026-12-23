@@ -461,8 +461,9 @@ split, retaining every positive trace amount.
 
 Before stage construction, steady two-liquid contacts with packet salt bounds
 require two external feeds and no side feeds. The adapter calls
-`Mixture.outside_domains` at the aqueous inlet mole fractions, temperature
-and pressure and refuses native `solute_molality` or `ionic_strength` violations.
+`Mixture.outside_domains` on the aqueous inlet mole fractions (requiring
+positive solvent flow for applicable salt records) and refuses native
+`solute_molality` or `ionic_strength` violations.
 A packet domain can add `organic_loading`, `solute` and `carrier` for the organic feed.
 
 For additional limits, pass `salt_domain=SaltDomain(...)` or put the same

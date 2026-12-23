@@ -143,4 +143,58 @@ def test_native_packet_inlet_domain() -> None:
     qualified = packet()
     with pytest.raises(ValueError, match="positive total aqueous flow"):
         check_salt_domain({WATER: 0}, model=qualified, T=T, P=1e5)
+    # Zero solvent with positive ions must be refused before stage construction.
+    saved_water = p.value(aq.flow[WATER])
+    aq.flow[WATER].fix(0)
+    with pytest.raises(ValueError, match="positive finite solvent flow"):
+        attach(replace(case, model=qualified), m)
+    assert not hasattr(m.fs.unit, "equilibrium_stages")
+    aq.flow[WATER].fix(saved_water)
     attach(replace(case, model=qualified), m)
+
+
+def test_flow_only_states_and_neutral_packet_domain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flow-only state blocks without T/P work with native and explicit salt domains."""
+    from idaes.core.util.exceptions import PropertyNotSupportedError  # type: ignore[import-untyped]
+    from test_mscontactor import prommis_extraction
+
+    from epcsaft_pse._contactor.guards import packet_domains
+    from epcsaft_pse.examples.reactive_sx import StreamStateData
+
+    build = StreamStateData.build
+
+    def build_flow_only(state: StreamStateData) -> None:
+        build(state)
+        state.del_component("temperature")
+        state.del_component("pressure")
+
+    monkeypatch.setattr(StreamStateData, "build", build_flow_only)
+    monkeypatch.setattr(StreamStateData, "define_state_vars", lambda self: {"flow": self.flow})
+
+    case, m = prommis_extraction()
+    unit = m.fs.extraction.mscontactor
+    aq = unit.aqueous_inlet_state[0]
+    with pytest.raises(PropertyNotSupportedError):
+        _ = aq.temperature
+    document: Any = document_mapping(case.model.parameters)
+    record = document["materialization"][0]["domains"][0]
+    record.update(
+        solvent=WATER, ionic_strength_solutes=[NA, ACETATE, H, OH],
+        ionic_strength_unit="mole / kilogram", solute_molality_unit="mole / kilogram",
+        ionic_strength_max=15, solute_molality_max={NA: 15},
+    )
+    # Neutral sub-mixture built from the same document has no bounded ions in component_ids.
+    neutral = Mixture(Parameters.from_mapping(document, components=[WATER, BUTANOL, ACID]))
+    assert packet_domains(neutral) == (False, [])
+
+    qualified = Mixture(Parameters.from_mapping(document, components=D1))
+    record["ionic_strength_max"] = 0.01
+    tight = Mixture(Parameters.from_mapping(document, components=D1))
+    with pytest.raises(ValueError, match="ionic_strength"):
+        adapt_mscontactor(m.fs.extraction, model=tight, problem=case.problem, pressure=1e5, **case.options)
+    assert not hasattr(unit, "equilibrium_stages")
+    ions = {NA: (0, 15), ACETATE: (0, 15), H: (0, 1), OH: (0, 1)}
+    domain = SaltDomain(ions, (0, 15), (0, 5), ACID, BUTANOL)
+    adapt_mscontactor(
+        m.fs.extraction, model=qualified, problem=case.problem, pressure=1e5, salt_domain=domain, **case.options,
+    )
