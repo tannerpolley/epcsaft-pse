@@ -765,6 +765,8 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
         ],
     )
 
+    models = []  # a unit holds only a weak reference to its model
+
     def make_nacl_unit(
         *,
         flow_basis: Any = MaterialFlowBasis.mass,
@@ -797,6 +799,7 @@ def test_missing_mass_wrong_support_and_p8_boundary_refusals() -> None:
                 },
             },
         )
+        models.append(m)
         return m.fs.unit
 
     with pytest.raises(ValueError, match="Missing molar mass for sodium-cation"):

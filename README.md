@@ -336,6 +336,20 @@ equilibrium call remains in the model. `check_saturation_branch(m)` re-evaluates
 the index after a solve with the same threshold and raises `SaturationBranchError`
 if the solved inlet crossed it. The coupled solver runs it after optimal termination.
 
+Standard IDAES initializers, such as `unit.default_initializer().initialize(unit)`,
+run the same charge, control, admission and enthalpy checks and seed the
+equilibrium. They restore every active flag they found, so they cannot switch the
+saturation branch. A state that needs the other branch raises
+`SaturationBranchError`. Call the unit's own `initialize()` first to choose
+the branch of its inlet and outlet together, or the state block's own if it stands
+alone. A new state starts on the saturated branch. The standard
+initializer also keeps outlet values that already exist, and a new state holds the
+package anchor. For a feed away from the anchor, pass
+`always_estimate_states=True` to the initializer to start each control-volume
+outlet from its inlet, as the unit's own `initialize()` does. Pass it too when a feed may
+have crossed saturation: an outlet that keeps its old values also keeps its old branch.
+Run `check_saturation_branch(m)` after the solve.
+
 ### System enthalpy (`enthalpy="system"`)
 
 With `enthalpy="system"` each state carries `enth_flow` (W), the Engine record's
