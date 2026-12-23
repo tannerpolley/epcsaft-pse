@@ -262,7 +262,7 @@ compatible Engine, request `("phase_enthalpy", phase)` or
 These callbacks load only when requested.
 
 Set `candidate_solids=True` on the equilibrium block, conserved property
-package or isothermal VL contactor to request a v10 record. Declare uniquely
+package or VL contactor to request a v10 record. Declare uniquely
 named free solids and disable warm starts. A single liquid or a liquid and
 neutral vapor can coexist with these candidates. Each strictly absent solid
 has zero amount and zero amount derivatives. At a switch a smooth derivative
@@ -517,27 +517,39 @@ The audit returns the native charge, cold-solve and stability checks per
 element, plus actual and callback mol/s for each balance-determined outlet.
 A disagreement identifies the affected phase and component.
 
-### Isothermal vapor–liquid stages with solid removal
+### Vapor–liquid stages with solid removal
 
 By default declare one `Free()` solid in the Engine problem with a ln K(T) correlation,
 a neutral reference and all nonzero formula species in the liquid support.
 Dissolution coefficients must be finite and nonnegative, with at least one
 positive coefficient. The adapter checks that the formula is charge neutral
-against the model before selecting a branch. Use `energy=False`.
+against the model before selecting a branch.
 
-Each `stage.solid_removal` is the rate in mol/s of formula units leaving
-that stage. For a dissolution coefficient νᵢ, the liquid balance
-loses νᵢ times this rate, multiplied by the species molar mass Mᵢ on mass
-ports. The solid contributes only this sink, including for a species shared
-with the vapor. Use the same reaction package with or without the solid.
-Incoming solids, solid holdup, two liquid phases with a solid, pinned amounts,
-and solid energy balances are outside this interface.
+Each `stage.solid_removal` is the outlet rate in mol/s of formula units.
+Pass `incoming_solids={(0, 1, "halite"): {"flow": 0.5, "temperature": 320}}`
+for a solid feed to element 1 at time 0 with `energy=True`. The liquid loses
+νᵢ times the outlet minus inlet rate, multiplied by Mᵢ on mass ports. Negative
+net removal represents dissolution. Omit thermal inputs for isothermal stages.
+
+Energy balances require Engine v10 and qualified calorics for all solids.
+The Engine evaluates the inlet solid molar enthalpy at the specified temperature
+(K) and optional pressure (Pa, default `problem.P`) using the declared problem
+feed, which must yield a positive amount of that solid at those conditions.
+Alternatively supply `enthalpy` (W) on the Engine reference instead of temperature
+and pressure. Both `flow` (mol/s) and `enthalpy` can be live Pyomo expressions.
+For recycle, link initialized variables to the source stage's `solid_removal`
+and `solid_enthalpy` by constraints after attachment. Use nonnegative flow bounds.
+The stage routes only the corresponding `phase_enthalpy[stream]` to each next
+fluid inlet. External liquid inlet states must be fixed. Dynamic solids inventory,
+two liquids with solids and user-pinned solid amounts remain unsupported.
 
 With `candidate_solids=True`, `stage.solid_removal[name]` tracks each
 candidate in mol/s. A species shared by several formulas loses the sum of
 their stoichiometric sinks in one liquid balance. A change of active solids
 is allowed when native replay confirms complementarity and outlet flows.
-The following fixed-branch rules apply to the default v9 mode.
+The following rules apply when `candidate_solids=False`. For an absent solid,
+a thermal stage retains a v10 record for the caloric reference while fixing both
+solid outlet variables at zero. Replay rejects any change to the occupied branch.
 
 At attachment the adapter first solves the declared fluid pair without the
 solid. A natural-log saturation index above 1e-8 on the equilibrated liquid
@@ -582,12 +594,12 @@ stage temperature after attachment and free its `heat_duty` to compute the duty
 of an isothermal stage. The model needs thermochemistry on every required
 species; a missing inlet or stage caloric basis refuses attachment.
 
-- On nonreactive liquid streams, H_in = Σ_j n_j h_row1(T_in, P_in, x_in) on the
+- On nonreactive liquid streams without solids, H_in = Σ_j n_j h_row1(T_in, P_in, x_in) on the
   liquid record, which matches `SystemEnthalpy` (Engine G3).
 - On vapor streams, H_in evaluates the compatible neutral vapor record for the
   declared vapor support on `phase="vapor"`, avoiding a two-phase branch on a
   single-phase gas.
-- On reactive stages, boundary and side liquid feeds must have fixed positive
+- On reactive or solid-bearing stages, boundary and side liquid feeds must have fixed positive
   temperature and pressure and fixed nonnegative species flows with positive
   total flow, electroneutrality within `charge_tolerance`, and nonnegative
   eliminated counter-ion weight. Their validated electroneutral weights map
@@ -597,7 +609,9 @@ species; a missing inlet or stage caloric basis refuses attachment.
   balanced by their counter-ions without introducing live zero ASL controls.
   `check_reactive_inlets` verifies read-only before coupled solves that fixed
   temperature, pressure, electroneutrality and all inlet weights and flows
-  remain unmutated. In VL the interstage liquid carries the upstream
+  remain unmutated. Solid-bearing VL stages pin all solids to zero in the external
+  liquid calculation to retain their reference. Each fluid carries only its own
+  phase enthalpy between elements. In reactive VL without solids the interstage liquid carries the upstream
   `system_enthalpy − H_vapor`. In reactive LL each interstage inlet uses
   the upstream `phase_enthalpy[stream]` directly, including in countercurrent
   cascades. The stage balance uses the sum of both outlet enthalpies.

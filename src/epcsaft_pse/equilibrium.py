@@ -297,7 +297,16 @@ class EquilibriumRows:
                 read = eq.derivative(self.model, cold, (kind, selector), "temperature_k")
                 if read.value is None:
                     raise ValueError(str(read.diagnostic_message))
-                if not isclose(value(magnitude(output, u.J)), read.value, rel_tol=AMOUNT_RTOL):
+                actual_h = value(magnitude(output, u.J))
+                if (name == "solid_enthalpy" and self.candidate_solids and read.value == 0
+                        and cold.solid_amounts[self.solids.index(selector)] == 0
+                        and ("system_enthalpy", None) in outputs):
+                    # A relative error against exact absence is undefined. Require the
+                    # ASL row to be zero and the solved contribution to leave H unchanged.
+                    system = value(magnitude(outputs["system_enthalpy", None], u.J))
+                    if isfinite(system) and system + actual_h == system and value(self.row(key)) == 0:
+                        continue
+                if not isclose(actual_h, read.value, rel_tol=AMOUNT_RTOL):
                     differences.append(key)
             check = {
                 "status": "different" if differences else "same",

@@ -15,7 +15,7 @@ from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.unit_models.mscontactor import _get_state_blocks  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
 from pyomo.core.expr.visitor import replace_expressions  # type: ignore[import-untyped]
-from pyomo.environ import Block, Constraint, Expression, value  # type: ignore[import-untyped]
+from pyomo.environ import Block, Constraint, Expression, Var, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 from pyomo.util.check_units import check_units_equivalent  # type: ignore[import-untyped]
 
@@ -28,7 +28,7 @@ from .energy import (
     free_stage_temperature,
     precheck_energy_inlets,
 )
-from .flows import from_molar_amount, stage_flows, to_molar_flow
+from .flows import MOLAR_FLOW, from_molar_amount, stage_flows, to_molar_flow
 from .guards import check_stage
 from .imposed_rows import Pair
 from .solids import audit_solid, select_solid, verify_anchor
@@ -51,6 +51,18 @@ class _StageEquilibriumData(EpcsaftBlockData):
         if self.config.solids:
             self._check_charge()
             select_solid(self)
+            stage = self.parent_block()
+            if stage.component("system_enthalpy") is not None:
+                if stage.solid_removal.is_indexed():
+                    stage.solid_enthalpy = Var(stage.solid_removal.index_set(), units=u.W)
+                    for name, h in stage.solid_enthalpy.items():
+                        self.config.outputs["solid_enthalpy", name] = h
+                else:
+                    stage.solid_enthalpy = Var(units=u.W)
+                    if stage.solid_removal.fixed:
+                        stage.solid_enthalpy.fix(0)
+                    else:
+                        self.config.outputs["solid_enthalpy", self.config.solids[0].name] = stage.solid_enthalpy
         return super()._configure_equilibrium()
 
     def build(self) -> None:
@@ -158,6 +170,8 @@ class _StageEquilibriumData(EpcsaftBlockData):
         stage = self.parent_block()
         if stage.component("phase_enthalpy") is not None:
             enthalpies = [value(h) for h in stage.phase_enthalpy.values()]
+            if self.config.solids:
+                enthalpies.extend(value(h) for h in stage.solid_enthalpy.values())
             total = sum(enthalpies)
             system = value(stage.system_enthalpy)
             result["enthalpy"] = {
@@ -293,6 +307,7 @@ def assemble_stages(
     model: Mixture,
     problem: eq.Problem,
     solids: Sequence[eq.Solid],
+    inlets: Mapping[tuple[Any, Any], dict[str, tuple[Any, Any]]],
     streams: tuple[str, str],
     canonical_streams: tuple[str, str],
     pressure_owner: str | None,
@@ -392,7 +407,17 @@ def assemble_stages(
                 _bind_stage_state(stage, "equal_pressure", other_p_out, "pressure", stage_p)
 
         feed, outlets = stage_flows(states, phases, names, molar_masses, stage_key)
-        thermal = energy_outputs(stage, problem, native_phase) if energy else {}
+        if solids:
+            incoming = inlets.get((t, e), {})
+            rates = {s.name: incoming.get(s.name, (0 * MOLAR_FLOW, None))[0] for s in solids}
+            stage.solid_inflow = Expression(list(rates), initialize=rates)
+            if energy:
+                stage.solid_inlet_enthalpy = Expression(expr=sum((h for _, h in incoming.values()), 0 * u.W))
+            for j, native in names.items():
+                for solid in solids:
+                    if solid.name in incoming and (nu := solid.formula.get(native)):
+                        feed[stage_key[j]] += nu * stage.solid_inflow[solid.name]
+        thermal = energy_outputs(stage, problem, native_phase, solids=bool(solids)) if energy else {}
         imposed_map = {(native_phase[s], stage_key[j]): outlets[s, j] for s, j in imposed}
         direct_outputs = (
             thermal
@@ -428,6 +453,7 @@ def assemble_stages(
             stages,
             stage_order,
             states_by_stage,
+            solids=solids,
             pressure_owner=pressure_owner,
             stage_pressure_exprs=stage_pressure_exprs,
             native_phase=native_phase,

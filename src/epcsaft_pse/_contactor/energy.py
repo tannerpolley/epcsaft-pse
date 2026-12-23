@@ -80,10 +80,10 @@ def free_stage_temperature(primary_out: Any, secondary_out: Any = None) -> Any:
     return stage_t
 
 
-def energy_outputs(stage: Any, problem: eq.Problem, native_phase: Mapping[str, str]) -> dict[Any, Any]:
+def energy_outputs(stage: Any, problem: eq.Problem, native_phase: Mapping[str, str], *, solids: bool = False) -> dict[Any, Any]:
     stage.system_enthalpy = Var(units=u.W, initialize=0.0, doc="Equilibrium system enthalpy of the stage feed")
     outputs: dict[Any, Any] = {("system_enthalpy", None): stage.system_enthalpy}
-    if problem.reactions and all(p.kind == "liquid" for p in fluid_phases(problem)):
+    if solids or (problem.reactions and all(p.kind == "liquid" for p in fluid_phases(problem))):
         stage.phase_enthalpy = Var(list(native_phase), units=u.W, initialize=0.0)
         for stream, phase in native_phase.items():
             outputs["phase_enthalpy", phase] = stage.phase_enthalpy[stream]
@@ -472,6 +472,7 @@ def close_stage_energy_balances(
     stage_order: Sequence[tuple[Any, Any]],
     states_by_stage: Mapping[tuple[Any, Any], Mapping[str, tuple[Any, Any, Any]]],
     *,
+    solids: Sequence[eq.Solid],
     pressure_owner: str | None,
     stage_pressure_exprs: Mapping[tuple[Any, Any], Any],
     native_phase: Mapping[str, str],
@@ -500,13 +501,15 @@ def close_stage_energy_balances(
                 {inv_names[cid]: cid for cid in support},
             )
 
-    reactive = bool(problem.reactions)
-    vap_stream = next((s for s, eng in native_phase.items() if declared[eng].kind == "vapor" and reactive), None)
+    common_reference = bool(problem.reactions or solids)
+    if solids:
+        problem = replace(problem, solids=[replace(s, amount=eq.Pinned(0)) for s in solids])
+    vap_stream = next((s for s, eng in native_phase.items() if declared[eng].kind == "vapor" and common_reference), None)
 
-    liq_outlet_stage = {
+    outlet_stage = {
         (t, s, id(outlet)): stages[t, e]
         for (t, e), st_map in states_by_stage.items()
-        for s, (_, outlet, _) in st_map.items() if reactive and s != vap_stream
+        for s, (_, outlet, _) in st_map.items() if common_reference
     }
 
     vapor_enthalpy_cache: dict[int, Any] = {}
@@ -531,7 +534,7 @@ def close_stage_energy_balances(
         vapor_enthalpy_cache[id(v_state)] = expr
         return expr
 
-    if reactive and vap_stream is not None:
+    if vap_stream is not None and not solids:
         for t, e in stage_order:
             stage = stages[t, e]
             v_in, _, v_side = states_by_stage[t, e][vap_stream]
@@ -542,16 +545,18 @@ def close_stage_energy_balances(
     for t, e in stage_order:
         stage = stages[t, e]
         states = states_by_stage[t, e]
-        inflow: list[Any] = []
+        inflow: list[Any] = [stage.solid_inlet_enthalpy] if solids else []
         for s, (inlet, _, side) in states.items():
             phase_decl = declared[native_phase[s]]
             for kind, st in (("inlet", inlet), ("side", side)):
                 if st is None:
                     continue
-                if phase_decl.kind == "vapor":
+                prev_stage = outlet_stage.get((t, s, id(st))) if kind == "inlet" else None
+                if solids and prev_stage is not None:
+                    inflow.append(prev_stage.phase_enthalpy[s])
+                elif phase_decl.kind == "vapor":
                     inflow.append(eval_vapor(stage, f"{s}_{kind}_enthalpy", s, st))
-                elif reactive:
-                    prev_stage = liq_outlet_stage.get((t, s, id(st))) if kind == "inlet" else None
+                elif common_reference:
                     if prev_stage is not None and vap_stream is None:
                         inflow.append(prev_stage.phase_enthalpy[s])
                     elif prev_stage is not None:
@@ -610,7 +615,7 @@ def close_stage_energy_balances(
         stage.heat_duty = Var(units=u.W, initialize=0.0, doc="Heat added to the stage")
         stage.heat_duty.fix(0.0)
         phase_h = stage.component("phase_enthalpy")
-        outflow = sum(phase_h.values()) if phase_h is not None else stage.system_enthalpy
+        outflow = sum(phase_h.values()) if phase_h is not None and not solids else stage.system_enthalpy
         stage.energy_balance = Constraint(expr=sum(inflow) + stage.heat_duty == outflow)
         n_stage = math.fsum(float(value(w)) for w in stage.equilibrium._composition.weights.values())
         rt_stage = n_stage * GAS_CONSTANT_J_PER_MOL_K * float(value(stage.equilibrium._state[0]))
@@ -620,6 +625,9 @@ def close_stage_energy_balances(
         iscale.constraint_scaling_transform(stage.energy_balance, scale)
         iscale.set_scaling_factor(stage.energy_balance, 1.0)
         _transform_output_row(stage.equilibrium, ("system_enthalpy", None), scale)
+        for solid in solids:
+            if ("solid_enthalpy", solid.name) in stage.equilibrium.outputs:
+                _transform_output_row(stage.equilibrium, ("solid_enthalpy", solid.name), scale)
         if phase_h is not None:
             for phase in native_phase.values():
                 _transform_output_row(stage.equilibrium, ("phase_enthalpy", phase), scale)
