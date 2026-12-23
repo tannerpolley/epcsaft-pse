@@ -696,6 +696,49 @@ does not predict physical heats. Phase switching, charged nonreactive
 stages, reactive LL, solids and prebuilt reaction packages remain outside
 this dynamic model.
 
+## Reaktoro bridge
+
+Install `epcsaft-pse[reaktoro]` and the conda-forge `reaktoro` package in the
+same environment. The bridge imports without either dependency.
+
+`epcsaft_pse.reaktoro.stream_amounts(state, names)` maps source component keys
+to Reaktoro species names. Pass the result to `aqueous_phase(parent, amounts)`
+as the `aqueous_phase` option of a `ReaktoroBlock`. The bridge exchanges mol/s,
+using the source molar masses for mass flows. Expressions get scaled equality
+links. Use `initialize_coupled(*blocks)` before the coupled solve below.
+The [hybrid brine example](src/epcsaft_pse/examples/hybrid_brine.py) shows how
+`species_map` validates Engine IDs and charges and how `closure` separates
+fixed-pH adjustments from dosing balances. Pass `water=mapping.water` to
+report the water molar-mass difference.
+
+`compile_network` takes a Reaktoro database, mappings from Reaktoro species
+and minerals to Engine IDs, and independent element inventories. For example,
+
+```python
+from epcsaft_pse.reaktoro import compile_network
+
+network = compile_network(
+    database,  # reaktoro.PhreeqcDatabase("pitzer.dat")
+    species={"H2O": "water", "Na+": "sodium-cation", "Cl-": "chloride-anion"},
+    minerals={"Halite": "halite"}, inventories=["O", "Na"],
+    temperature_range=(273.15, 423.15),
+)
+problem = network.problem(T=298.15, P=101325, feed=feed)  # Engine species amounts
+config = network.parameter_block_config(model=mixture, problem=problem)
+```
+
+Pass `**config` to `ConservedEquilibriumParameterBlock`. Candidate solids
+require Engine v10. The polynomial path uses the declared temperature range
+in kelvin and the database reference pressure. For absolute Gibbs models such
+as SUPCRT, supply explicit `primary` names and a fixed `temperature` in kelvin.
+Default `solute_molality_ratios` sum the non-solvent mineral formulas; supply
+explicit `solute_molality_ratios` whenever any selected non-solvent species is
+not covered by a mineral (or no minerals are selected). Supply
+`solid_molar_volumes` (m³/mol, keyed by Reaktoro mineral name) for database
+minerals without a positive `V0`, and `database_file` for custom database
+provenance. Inspect `network.provenance` for source parameters, versions,
+reference conditions and conversion details.
+
 ## Coupled cyipopt solves
 
 Install native `cyipopt` and the PyNumero ASL library (`idaes get-extensions`) for
