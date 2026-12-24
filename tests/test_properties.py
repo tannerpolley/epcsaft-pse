@@ -7,7 +7,7 @@ import epcsaft as engine
 import numpy as np
 import pyomo.environ as p  # type: ignore[import-untyped]
 import pytest
-from engine_inputs import NACL, direct, halite_declaration, mixture
+from engine_inputs import NACL, direct, halite_declaration, mixture, permittivity_model
 from epcsaft.eos import property_asl_record
 from epcsaft.idaes import (
     PropertyExternalFunction,
@@ -20,6 +20,7 @@ from idaes.core.util import scaling as iscale  # type: ignore[import-untyped]
 from idaes.models.properties.modular_properties.base.generic_property import (  # type: ignore[import-untyped]
     GenericParameterBlock,
 )
+from permittivity_checks import check_derivatives
 from pyomo.contrib.pynumero.interfaces.pyomo_nlp import PyomoNLP  # type: ignore[import-untyped]
 from pyomo.util.check_units import assert_units_consistent  # type: ignore[import-untyped]
 
@@ -719,3 +720,55 @@ def test_vapor_mechanical_response_without_calorics(refusal_first: bool) -> None
         for obj in (m.b.outputs[key], m.b.output_constraints[key]):
             assert iscale.get_scaling_factor(obj) == pytest.approx(1 / expected, rel=1e-10)
         assert m.specification.fixed and m.specification.value == 300 and m.specification.stale
+
+
+@pytest.mark.parametrize("density", [False, True])
+@pytest.mark.parametrize("mode", ["exact", "first_order"])
+def test_bulk_relative_permittivity(density: bool, mode: str) -> None:
+    model = permittivity_model(density)
+    names = model.component_ids
+    x = [0.98, 0.003, 0.007, 0.01]
+    m = p.ConcreteModel()
+    m.T = p.Var(initialize=303.15, units=u.K)
+    m.P = p.Var(initialize=4e5, units=u.Pa)
+    m.flow = p.Var(names, initialize=dict(zip(names, x, strict=True)), units=u.mol / u.s)
+    key = ("bulk_relative_permittivity", None)
+    state = model.state(p.value(m.T), P=p.value(m.P), x=x, phase="liquid")
+    if density:
+        # Yang 2024 Table 6, solvent molar density in mol/L.
+        expected = 1 + 0.3777 * state.molar_density * x[0] / 1000 * (1403 / p.value(m.T) - 1)
+    else:
+        dt = p.value(m.T) - 298.15
+        water = 78.41043478578715 - 0.36133766233691506 * dt + 0.00076555618295 * dt**2
+        expected = water / (1 + 4.84869223079712 * sum(x[1:]))
+    assert state.bulk_relative_permittivity == pytest.approx(expected, rel=1e-10)
+
+    def attach() -> None:
+        m.b = EpcsaftBlock(
+            model=model, state={"temperature": m.T, "pressure": m.P}, composition=m.flow,
+            species={j: j for j in names}, counter_ion=names[-1], outputs={key: None}, derivatives=mode,
+        )
+
+    if not caps.supports_bulk_relative_permittivity():
+        with pytest.raises(NotImplementedError, match=key[0]):
+            attach()
+        return
+    attach()
+    m.b.initialize()
+    output = m.b.outputs[key]
+    assert p.value(output) == pytest.approx(state.bulk_relative_permittivity, rel=1e-10)
+    assert iscale.get_scaling_factor(output) == pytest.approx(1 / expected)
+    assert m.b.audit()["charge"]["status"] == "passed"
+    if mode == "exact":
+        check_derivatives(m, m.b._expressions[key], m.T, m.P, [m.flow[j] for j in names[:-1]], density)
+
+
+def test_undeclared_permittivity() -> None:
+    key = ("bulk_relative_permittivity", None)
+    if not caps.supports_bulk_relative_permittivity():
+        with pytest.raises(NotImplementedError, match=key[0]):
+            case("N1", "mol/s", {key: None})
+        return
+    m = case("N1", "mol/s", {key: None})
+    with pytest.raises(RuntimeError, match="epcsaft_property:"):
+        m.b.initialize()

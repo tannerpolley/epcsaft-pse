@@ -1,13 +1,23 @@
 """Pinned packet inputs shared by the property and coupled-solver cases."""
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import epcsaft as engine
 
 from epcsaft_pse.examples._salt_inputs import NACL, halite_declaration, packet_root
 
-__all__ = ["NACL", "direct", "halite_declaration", "mixture", "packet_root", "raw_ln_activity"]
+__all__ = [
+    "NACL",
+    "direct",
+    "halite_declaration",
+    "mixture",
+    "packet_root",
+    "permittivity_model",
+    "raw_ln_activity",
+]
 
 
 def mixture(packet: str, names: tuple[str, ...]) -> engine.Mixture:
@@ -63,3 +73,40 @@ def raw_ln_activity(model: engine.Mixture, T: float, P: float, moles: dict[str, 
             molality = moles[j] / (moles["water"] * mw)
             out[j] = ln_phi_i - ln_phi_dilute + math.log(x[water] * P / 1e5 * molality)
     return out
+
+
+def permittivity_model(density: bool = False) -> engine.Mixture:
+    """Four-component test inputs for differentiating the two bulk dielectric laws."""
+    from carbonation_inputs import CL, LI, NA, PARAMETERS, WATER
+
+    doc = json.loads(PARAMETERS.read_text())
+    law = next(
+        c for c in doc["correlations"] if c["component_id"] == WATER and c["family"] == "relative_permittivity"
+    )
+    if density:
+        family = next(f for f in doc["model_families"] if f["kind"] == "permittivity")
+        family["choice"] = "solvent-density-temperature"
+        doc["correlations"].remove(law)
+        doc["model_coefficients"] = [
+            c for c in doc["model_coefficients"] if c["family"] != "ion_fraction_suppression_coefficient"
+        ]
+        water = next(c for c in doc["components"] if c["component_id"] == WATER)
+        for name, magnitude, unit in (
+            ("dielectric_volume", 0.3777, "liter / mole"),
+            ("dielectric_temperature", 1403, "kelvin"),
+        ):
+            water["coefficients"].append(
+                {
+                    "identity": f"component/water/{name}",
+                    "family": name,
+                    "value": {"magnitude": magnitude, "unit": unit},
+                    "provenance": {"source_id": "yang-2024", "locator": "Table 6"},
+                }
+            )
+    else:
+        mea = json.loads((Path(__file__).parent / "data/mea/parameters.json").read_text())
+        polynomial = next(
+            c for c in mea["correlations"] if c["component_id"] == WATER and c["family"] == "relative_permittivity"
+        )
+        law.update(polynomial)
+    return engine.Mixture(engine.Parameters.from_mapping(doc, components=(WATER, LI, NA, CL)))

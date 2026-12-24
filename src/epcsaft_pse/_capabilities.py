@@ -7,7 +7,7 @@ from typing import Any
 
 from epcsaft import Mixture, Parameters, eos
 from epcsaft import equilibrium as eq
-from epcsaft.idaes import PropertyExternalFunction, asl_library
+from epcsaft.idaes import PropertyExternalFunction, asl_library, property_configuration
 
 from .examples._salt_inputs import (
     CL,
@@ -92,3 +92,16 @@ def _zero_feed_trace(library: str) -> bool:
             return False
         raise
     return bool(f == 0 and g[:3] == [0, 0, 1] and h[:6] == [0] * 6)
+
+
+def supports_bulk_relative_permittivity() -> bool:
+    return _bulk_relative_permittivity(str(asl_library()))
+
+
+@cache
+def _bulk_relative_permittivity(library: str) -> bool:
+    package = property_configuration(
+        _held(NACL), phases=("liquid",), state_bounds={}, temperature_ref=298.15, pressure_ref=1e5
+    )
+    options = package["phases"]["liquid"]["equation_of_state_options"]
+    return "bulk_relative_permittivity" in options.get("rows", {})

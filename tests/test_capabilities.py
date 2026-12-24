@@ -42,3 +42,19 @@ def test_phase_enthalpy_and_candidate_markers_are_independent(monkeypatch: pytes
     monkeypatch.setattr(eq, "SolvedStateObservableKind", SimpleNamespace())
     monkeypatch.setattr(eq, "asl_record", lambda *, candidate_solids: None)
     assert caps.supports_candidate_solids() and not caps.supports_phase_enthalpy()
+
+
+@pytest.mark.parametrize("rows", [None, {"density": 0}, {"bulk_relative_permittivity": 0}])
+def test_permittivity_marker(monkeypatch: pytest.MonkeyPatch, rows: Any) -> None:
+    calls = []
+
+    def configuration(model: Any, **kwargs: Any) -> Any:
+        calls.append(model)
+        options = {} if rows is None else {"rows": rows}
+        return {"phases": {"liquid": {"equation_of_state_options": options}}}
+
+    monkeypatch.setattr(caps, "property_configuration", configuration)
+    monkeypatch.setattr(caps, "asl_library", lambda: f"test-{rows}")
+    for _ in range(2):
+        assert caps.supports_bulk_relative_permittivity() is ("bulk_relative_permittivity" in (rows or {}))
+    assert len(calls) == 1

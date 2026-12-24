@@ -5,11 +5,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from epcsaft import Mixture
-from idaes.core import StateBlockData  # type: ignore[import-untyped]
+from idaes.core import MaterialFlowBasis, StateBlockData  # type: ignore[import-untyped]
 from pyomo.common.collections import ComponentMap  # type: ignore[import-untyped]
-from pyomo.environ import Constraint, value  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import replace_expressions  # type: ignore[import-untyped]
+from pyomo.environ import Constraint, Expression, value  # type: ignore[import-untyped]
 from pyomo.environ import units as u
 
+from ._capabilities import supports_bulk_relative_permittivity
 from .adapters import adapt_mcas
 from .block import ActivityReferenceError, check_activity_reference
 from .composition import elimination_coefficients
@@ -58,6 +60,8 @@ class NanofiltrationAdapter:
         # (state, its component names before adapting, the names the completed adaptation added)
         self._built: list[tuple[Any, set[str], list[str]]] = []
         self._deactivated: list[Any] = []
+        self._solvation: list[tuple[Any, Any]] = []
+        self._eps: dict[Any, Any] = {}
         self._bounds = ComponentMap()
         self._dielectric: float | None = None
         self.permittivity: dict[str, Any] | None = None
@@ -65,7 +69,8 @@ class NanofiltrationAdapter:
         params = unit.config.property_package
         if set(self.species) != set(params.component_list):
             raise ValueError("species must map every MCAS component to an Engine component")
-        if permittivity:
+        live = permittivity and supports_bulk_relative_permittivity()
+        if permittivity and not live:
             for b in unit.model().block_data_objects(descend_into=True):
                 if isinstance(b, StateBlockData) and b.params is params and not _inside(b, unit):
                     raise ValueError(
@@ -77,13 +82,15 @@ class NanofiltrationAdapter:
                 for indexed in _STATES[location](unit):
                     for key, state in indexed.items():
                         self._adapt(state, key[0] if isinstance(key, tuple) else key, location == "interface")
-            if permittivity:
+            if live:
+                self._attach_permittivity(params)
+            elif permittivity:
                 self._dielectric = value(params.dielectric_constant)
                 self._refresh_permittivity()
         except Exception:
             self._restore()  # a refused adaptation leaves the unit as it was
             raise
-        if permittivity:
+        if permittivity and not live:
             unit._epcsaft_check = self._check_permittivity
             unit._epcsaft_refresh = self._refresh_permittivity
         original = unit.initialize
@@ -129,6 +136,55 @@ class NanofiltrationAdapter:
         added.extend(n for n in state.component_map() if n not in before)
         self.states.append(state)
 
+    def _attach_permittivity(self, params: Any) -> None:
+        unit = self.unit
+        key = ("bulk_relative_permittivity", None)
+        for t in unit.flowsheet().time:
+            inlet = unit.feed_side.properties_in[t]
+            before = set(inlet.component_map())
+            added: list[str] = []
+            self._built.append((inlet, before, added))
+            flows = (
+                inlet.flow_mass_phase_comp
+                if inlet.get_material_flow_basis() == MaterialFlowBasis.mass
+                else inlet.flow_mol_phase_comp
+            )
+            for var in flows.values():
+                self._bounds.setdefault(var, var.lb)
+            inlet.epcsaft_permittivity = adapt_mcas(
+                inlet, model=self.model, species=self.species, counter_ion=self.counter_ion, outputs={key: None}
+            )
+            block = inlet.epcsaft_permittivity
+            # Use the expression across state boundaries so local initialization needs no extra free Var.
+            block.value_expression = Expression(expr=block._expressions[key])
+            block._refresh_outputs(initialize=True)
+            self._eps[t] = block.value_expression
+            added.extend(n for n in inlet.component_map() if n not in before)
+
+        def substitute(expr: Any, t: Any) -> Any:
+            return replace_expressions(
+                expr, {id(params.dielectric_constant): self._eps[t]}, remove_named_expressions=False
+            )
+
+        for (t, _), energy in unit.gibbs_solvation_comp.items():
+            self._solvation.append((energy, energy.expr))
+            energy.set_value(substitute(energy.expr, t))
+        for state in unit.block_data_objects(descend_into=True):
+            if not isinstance(state, StateBlockData) or state.params is not params:
+                continue
+            row = state.component("eq_debye_huckel_constant")
+            if row is None:
+                continue
+            idx = state.index()
+            t = idx[0] if isinstance(idx, tuple) else idx
+            added = []
+            self._built.append((state, set(state.component_map()), added))
+            # Substitute in the scaled equation itself, including any WaterTAP scaling transform.
+            state.eq_debye_huckel_constant_epcsaft = Constraint(expr=substitute(row.expr, t))
+            row.deactivate()
+            self._deactivated.append(row)
+            added.append("eq_debye_huckel_constant_epcsaft")
+
     def _fixed_inlet(self) -> Any:
         inlets = [self.unit.feed_side.properties_in[t] for t in self.unit.flowsheet().time]
         for inlet in inlets:
@@ -170,6 +226,7 @@ class NanofiltrationAdapter:
         permittivity = self.model.state(T, P=P, x=x, phase="liquid").bulk_relative_permittivity
         self.unit.config.property_package.dielectric_constant.set_value(permittivity)
         self.permittivity = {
+            "mode": "value_only",
             "temperature": T,
             "pressure": P,
             "x": dict(zip(self.model.component_ids, x, strict=True)),
@@ -178,9 +235,23 @@ class NanofiltrationAdapter:
         }
 
     def audit(self) -> dict[str, Any]:
+        permittivity = self.permittivity
+        if self._eps:
+            points = {}
+            for t, expr in self._eps.items():
+                inlet = self.unit.feed_side.properties_in[t]
+                weights = [value(w) for w in inlet.epcsaft_permittivity._composition.weights.values()]
+                total = sum(weights)
+                points[t] = {
+                    "temperature": value(inlet.temperature),
+                    "pressure": value(inlet.pressure),
+                    "x": dict(zip(self.model.component_ids, (w / total for w in weights), strict=True)),
+                    "value": value(expr),
+                }
+            permittivity = {"mode": "live", "points": points}
         return {
             "states": {s.name: s.epcsaft_activity.audit() for s in self.states},
-            "permittivity": self.permittivity,
+            "permittivity": permittivity,
         }
 
     def detach(self) -> None:
@@ -191,6 +262,10 @@ class NanofiltrationAdapter:
         self._restore()
 
     def _restore(self) -> None:
+        for energy, original in reversed(self._solvation):
+            energy.set_value(original)
+        self._solvation.clear()
+        self._eps.clear()
         for row in self._deactivated:
             row.activate()
         for state, before, added in reversed(self._built):
@@ -217,9 +292,9 @@ def adapt_nanofiltration_dspmde(
     """Replace the MCAS activity coefficients of electroneutral DSPM-DE states with Engine activities.
 
     In each adapted state, act_coeff·c = a_j·1000 mol/m³ replaces the MCAS row, which is
-    deactivated, so per-state DOF stays 0. The EOS reference uses the fixed feed inlet
-    temperature. Pore states keep WaterTAP's coefficients. `permittivity=True` sets the
-    dedicated MCAS parameter block's dielectric constant to the Engine value at the inlet.
+    deactivated, so per-state DOF stays 0. Pore states keep WaterTAP's coefficients.
+    `permittivity=True` uses live inlet permittivity per time point when supported.
+    Older Engines require fixed inlet temperature and a dedicated MCAS parameter block.
     """
     nf = _require("watertap.unit_models.nanofiltration_DSPMDE_0D", "watertap")
     if not isinstance(unit, nf.NanofiltrationData):

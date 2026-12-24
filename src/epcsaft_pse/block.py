@@ -54,6 +54,7 @@ _SOLVENT_UNITS = {
     "water_activity": u.dimensionless,
 }
 _OUTPUT_UNITS = {
+    "bulk_relative_permittivity": u.dimensionless,
     "density": u.mol / u.m**3,
     "molar_enthalpy": u.J / u.mol,
     "ln_fugacity_coefficient": u.dimensionless,
