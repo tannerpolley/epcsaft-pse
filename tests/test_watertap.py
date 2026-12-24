@@ -14,7 +14,7 @@ from permittivity_checks import check_derivatives
 from pyomo.core.expr.visitor import identify_mutable_parameters  # type: ignore[import-untyped]
 
 pytest.importorskip("watertap")
-from idaes.core import FlowsheetBlock  # type: ignore[import-untyped]
+from idaes.core import FlowsheetBlock, StateBlockData  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from idaes.core.util.scaling import calculate_scaling_factors  # type: ignore[import-untyped]
 from watertap.core.solvers import get_solver  # type: ignore[import-untyped]
@@ -457,6 +457,27 @@ def test_permittivity_two_times() -> None:
         assert point["temperature"] == 298.15 + 10 * t
         expected = model.state(point["temperature"], P=4e5, x=list(point["x"].values()), phase="liquid")
         assert point["value"] == pytest.approx(expected.bulk_relative_permittivity, rel=1e-10)
+    eps0, eps1 = points[0]["value"], points[1]["value"]
+    eps_pore0 = p.value(unit.dielectric_constant_pore[0])
+    eps_pore1 = p.value(unit.dielectric_constant_pore[1])
+    expected_ratio = (1.0 / eps_pore1 - 1.0 / eps1) / (1.0 / eps_pore0 - 1.0 / eps0)
+    for ion in IONS:
+        ratio = p.value(unit.gibbs_solvation_comp[1, ion]) / p.value(unit.gibbs_solvation_comp[0, ion])
+        assert ratio == pytest.approx(expected_ratio, rel=1e-10)
+    dh_constants = []
+    for state in unit.block_data_objects(descend_into=True):
+        if isinstance(state, StateBlockData) and state.component("eq_debye_huckel_constant_epcsaft") is not None:
+            idx = state.index()
+            t = idx[0] if isinstance(idx, tuple) else idx
+            eps_t = points[t]["value"]
+            dh_constants.append(
+                p.value(state.debye_huckel_constant)
+                * (eps_t * p.value(state.temperature)) ** 1.5
+                / math.sqrt(p.value(state.dens_mass_solvent))
+            )
+    assert len(dh_constants) == 22
+    for value_dh in dh_constants[1:]:
+        assert value_dh == pytest.approx(dh_constants[0], rel=1e-8)
 
 
 def test_permittivity_inlet_bounds_and_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
