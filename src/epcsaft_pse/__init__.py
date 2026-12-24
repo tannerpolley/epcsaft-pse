@@ -15,6 +15,8 @@ from .block import refresh_activity_references as refresh_activity_references
 from .mscontactor import adapt_mscontactor as adapt_mscontactor
 from .mscontactor import check_reactive_inlets as check_reactive_inlets
 from .mscontactor import mscontactor_reactions as mscontactor_reactions
+from .onset import FluidOnsetPhase as FluidOnsetPhase
+from .onset import FluidOnsetState as FluidOnsetState
 from .onset import OnsetResult as OnsetResult
 from .onset import SolidOnsetBlock as SolidOnsetBlock
 from .onset import SolidOnsetState as SolidOnsetState

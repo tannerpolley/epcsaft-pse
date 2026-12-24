@@ -24,6 +24,10 @@ def ionic_reference_serializer() -> Any:
     return getattr(eos, "ionic_reference_asl_record", None)
 
 
+def phase_margin_serializer() -> Any:
+    return getattr(eos, "phase_margin_asl_record", None)
+
+
 def supports_phase_enthalpy() -> bool:
     return hasattr(eq.SolvedStateObservableKind, "PhaseEnthalpy")
 

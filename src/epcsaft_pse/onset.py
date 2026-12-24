@@ -1,14 +1,19 @@
-"""Solid complementarity on one liquid in square flowsheets."""
+"""Solid and neutral fluid onset on one parent phase in square flowsheets."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 import pyomo.environ as p  # type: ignore[import-untyped]
+from epcsaft.idaes import PropertyExternalFunction, asl_library
 from idaes.core import ProcessBlock, ProcessBlockData, declare_process_block_class  # type: ignore[import-untyped]
 from idaes.core.util.model_statistics import degrees_of_freedom  # type: ignore[import-untyped]
 from pyomo.common.config import ConfigValue  # type: ignore[import-untyped]
+from pyomo.contrib.pynumero.exceptions import PyNumeroEvaluationError  # type: ignore[import-untyped]
+from pyomo.core.expr.visitor import identify_variables  # type: ignore[import-untyped]
 
+from ._capabilities import phase_margin_serializer
 from .block import EpcsaftBlock
 from .composition import magnitude
 from .equilibrium import AMOUNT_RTOL, CANDIDATE_ATOL_PER_FEED, SATURATION_THRESHOLD
@@ -34,6 +39,31 @@ class SolidOnsetState:
 
 
 @dataclass(frozen=True)
+class FluidOnsetPhase:
+    """Neutral trial support and positive starting weights, by Engine component ID."""
+
+    name: str
+    kind: str
+    composition: Mapping[str, float]
+    omit: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FluidOnsetState:
+    block: str
+    phase: str
+    kind: str
+    amount: float
+    margin: float | None
+    scaled_amount: float
+    bias: float | None
+    branch: str
+    composition: dict[str, float] | None
+    margin_residual: float | None
+    fraction_residual: float | None
+
+
+@dataclass(frozen=True)
 class OnsetResult:
     """History records (tau, termination) with zero denoting the exact solve."""
 
@@ -42,30 +72,88 @@ class OnsetResult:
     solids: tuple[SolidOnsetState, ...]
     balance_residual: float
     history: tuple[tuple[float, str], ...]
+    fluids: tuple[FluidOnsetState, ...] = ()
+    message: str = ""
+
+
+def _validate_phases(cfg: Any) -> None:
+    if not cfg.solids and not cfg.fluid_phases:
+        raise ValueError("Declare at least one solid or fluid phase")
+    if cfg.phase not in ("liquid", "vapor"):
+        raise ValueError("Parent phase must be liquid or vapor")
+    charges = dict(zip(cfg.model.component_ids, cfg.model.parameters.charge_numbers, strict=True))
+    if cfg.phase == "vapor" and (cfg.solids or any(charges.values())):
+        raise ValueError("A vapor parent cannot have solids or ions")
+    names = [s.name for s in cfg.solids]
+    kinds = set()
+    for trial in cfg.fluid_phases:
+        if not isinstance(trial, FluidOnsetPhase):
+            raise TypeError("fluid_phases must contain FluidOnsetPhase declarations")
+        names.append(trial.name)
+        if trial.kind not in ("liquid", "vapor") or trial.kind in kinds:
+            raise ValueError("Declare at most one fluid candidate per kind (liquid or vapor)")
+        kinds.add(trial.kind)
+        for i in (*trial.composition, *trial.omit):
+            if i not in charges:
+                raise ValueError(f"Unknown trial species {i}")
+            if charges[i]:
+                raise ValueError(f"Ion {i} cannot appear in trial composition or omit")
+            if i in trial.composition and i in trial.omit:
+                raise ValueError(f"{i} cannot appear in both composition and omit")
+        for i, charge in charges.items():
+            if not charge and i not in trial.composition and i not in trial.omit:
+                raise ValueError(f"Include neutral species {i} in composition or explicitly name it in omit")
+        if not trial.composition:
+            raise ValueError("Trial composition must contain positive neutral starting amounts")
+        for i, amount in trial.composition.items():
+            if not isfinite(amount) or amount <= 0:
+                raise ValueError(f"Positive finite trial amount required for {i}")
+    if len(set(names)) != len(names):
+        raise ValueError("Solid and fluid candidate names must be unique")
+
+
+# A native refusal retains the complete ASL message, including the failed selector.
+_TrialResult = tuple[float, dict[str, float]] | str
+
+
+def _absence(message: str) -> bool:
+    return message.split(":", 2)[1] in ("returned_to_parent", "trial_branch_mismatch")
+
+
+def _branch(a: float, b: float) -> str:
+    if max(abs(a), abs(b)) <= SATURATION_THRESHOLD:
+        return "onset"
+    return "present" if a > b else "absent"
+
+
+def _fb(a: Any, gap: Any, tau: Any) -> Any:
+    return p.sqrt(a**2 + gap**2 + 2 * tau) - a - gap == 0
 
 
 @declare_process_block_class("SolidOnsetBlock")
 class SolidOnsetBlockData(ProcessBlockData):
-    """Live liquid saturation rows and solid amounts in mol."""
+    """Live saturation and phase-margin rows with parent and candidate amounts in mol."""
 
     CONFIG = ProcessBlockData.CONFIG()
-    for option in ("model", "state", "feed", "solids", "neutral_reference", "counter_ion"):
+    for option in ("model", "state", "feed", "neutral_reference", "counter_ion"):
         CONFIG.declare(option, ConfigValue())
+    CONFIG.declare("phase", ConfigValue(default="liquid"))
+    CONFIG.declare("solids", ConfigValue(default=()))
     CONFIG.declare("fluid_phases", ConfigValue(default=()))
 
     def build(self) -> None:
         super().build()
         cfg = self.config
-        if cfg.fluid_phases:
+        serializer = phase_margin_serializer() if cfg.fluid_phases else None
+        if cfg.fluid_phases and serializer is None:
             raise NotImplementedError(
                 "Fluid onset requires native P12 ASL phase-margin export (tannerpolley/epcsaft#476)"
             )
+        _validate_phases(cfg)
         ids = cfg.model.component_ids
         if set(cfg.feed) != set(ids):
             raise ValueError("feed must match model.component_ids")
         formulas = {s.name: s.formula for s in cfg.solids}
-        if not formulas or len(formulas) != len(cfg.solids):
-            raise ValueError("Declare at least one solid with unique names")
         self.feed = p.Expression(ids, rule=lambda b, i: magnitude(cfg.feed[i], p.units.mol))
         self.solid_amount = p.Var(list(formulas), initialize=0)
         self.liquid_amount = p.Var(ids, bounds=(1e-20, None))
@@ -73,6 +161,7 @@ class SolidOnsetBlockData(ProcessBlockData):
         self.property = EpcsaftBlock(
             model=cfg.model,
             state=cfg.state,
+            phase=cfg.phase,
             composition=self.liquid_amount,
             basis="amount",
             counter_ion=cfg.counter_ion,
@@ -86,30 +175,122 @@ class SolidOnsetBlockData(ProcessBlockData):
         )
         self.stability_gap = p.Expression(list(formulas), rule=lambda b, s: -b.saturation_index[s])
         self.tau = p.Param(mutable=True, initialize=1e-2)
+        self.complementarity = p.Constraint(
+            list(formulas), rule=lambda b, s: _fb(b.scaled_amount[s], b.stability_gap[s], b.tau)
+        )
+        self._owned: list[Any] = []
+        self._held: dict[str, _TrialResult] = {}
+        self._errors: dict[str, str] = {}
+        self._trials = {trial.name: trial for trial in cfg.fluid_phases}
+        if self._trials:
+            self._build_fluids(serializer)
+
         self.balance = p.Constraint(
             ids,
             rule=lambda b, i: (
                 b.liquid_amount[i]
                 == b.feed[i] - sum(formula.get(i, 0) * b.solid_amount[s] for s, formula in formulas.items())
+                - sum(b.fluid_amount[q] * b.trial_fraction[q, i]
+                      for q, trial in b._trials.items() if i in trial.composition)
             ),
         )
 
-        def fb(b: Any, s: str) -> Any:
-            a, gap = b.scaled_amount[s], b.stability_gap[s]
-            return p.sqrt(a**2 + gap**2 + 2 * b.tau) - a - gap == 0
+    def _build_fluids(self, serializer: Any) -> None:
+        cfg = self.config
+        names = list(self._trials)
+        support = [(q, i) for q, trial in self._trials.items() for i in trial.composition]
+        self.fluid_amount = p.Var(names, initialize=0)
+        self.phase_margin = p.Var(names)
+        self.trial_fraction = p.Var(support)
+        self.fluid_amount_scale = p.Param(names, mutable=True, initialize=1)
+        self.scaled_fluid_amount = p.Expression(
+            names, rule=lambda b, q: b.fluid_amount[q] / b.fluid_amount_scale[q]
+        )
+        self.margin_callback = PropertyExternalFunction(
+            library=str(asl_library()), function="epcsaft_phase_margin"
+        )
+        self._records = {
+            q: serializer(cfg.model, parent=cfg.phase, trial=trial.kind, composition=trial.composition)
+            for q, trial in self._trials.items()
+        }
+        self._selectors = {i: str(j) for j, i in enumerate(cfg.model.component_ids, 1)}
+        self.margin_constraint = p.Constraint(
+            names, rule=lambda b, q: b.phase_margin[q] == b.margin_callback(*b._args(q), "0")
+        )
+        self.fraction_constraint = p.Constraint(
+            support, rule=lambda b, q, i: (
+                b.trial_fraction[q, i] == b.margin_callback(*b._args(q), b._selectors[i])
+            )
+        )
+        self.fluid_complementarity = p.Constraint(
+            names, rule=lambda b, q: _fb(b.scaled_fluid_amount[q], b.phase_margin[q], b.tau)
+        )
 
-        self.complementarity = p.Constraint(list(formulas), rule=fb)
-        self._owned: list[Any] = []
+    def _args(self, q: str) -> tuple[Any, ...]:
+        return (
+            *self.property._state, *self.property._composition.weights.values(),
+            *self.config.model.active_parameter_values, self._records[q],
+        )
+
+    def _evaluate_trial(self, q: str) -> _TrialResult:
+        args = self._args(q)
+
+        def evaluate(selector: str) -> float:
+            return self.margin_callback.evaluate_fgh([*args, selector], fgh=2)[0]
+
+        try:
+            return evaluate("0"), {i: evaluate(self._selectors[i]) for i in self._trials[q].composition}
+        except RuntimeError as exc:
+            if not str(exc).startswith("epcsaft_phase_margin:"):
+                raise
+            return str(exc)
+
+    def _set_trial(self, q: str, margin: float, fractions: Mapping[str, float]) -> None:
+        self.fluid_amount[q].set_value(0)
+        self.phase_margin[q].set_value(margin)
+        for i, w in fractions.items():
+            self.trial_fraction[q, i].set_value(w)
+
+    def _fluid_variables(self, q: str) -> tuple[Any, ...]:
+        return (
+            self.fluid_amount[q], self.phase_margin[q],
+            *(self.trial_fraction[q, i] for i in self._trials[q].composition),
+        )
+
+    def _fluid_rows(self, q: str) -> tuple[Any, ...]:
+        return (
+            self.margin_constraint[q], self.fluid_complementarity[q],
+            *(self.fraction_constraint[q, i] for i in self._trials[q].composition),
+        )
+
+    def _reset_trial(self, q: str) -> None:
+        start = self._trials[q].composition
+        total = sum(start.values())
+        self._set_trial(q, 0.0, {i: v / total for i, v in start.items()})
+
+    def _hold(self, q: str, message: str) -> None:
+        self._held[q] = message
+        for var in self._fluid_variables(q):
+            var.fix()
+        for row in self._fluid_rows(q):
+            row.deactivate()
+
+    def _unhold(self, q: str) -> None:
+        del self._held[q]
+        for var in self._fluid_variables(q):
+            var.unfix()
+        for row in self._fluid_rows(q):
+            row.activate()
 
     def _positive_feed(self) -> dict[str, float]:
         feed = {i: p.value(f) for i, f in self.feed.items()}
         for i, amount in feed.items():
-            if not amount > 0:
+            if not isfinite(amount) or amount <= 0:
                 raise ValueError(f"Positive feed required for {i}")
         return feed
 
     def initialize(self) -> None:
-        """Start with feed in the liquid and freeze the feed-based scales."""
+        """Start with feed in the parent and freeze the feed-based scales."""
         feed = self._positive_feed()
         for i, amount in feed.items():
             self.liquid_amount[i].set_value(amount)
@@ -118,26 +299,50 @@ class SolidOnsetBlockData(ProcessBlockData):
             self.amount_scale[s.name] = min(feed[i] / nu for i, nu in s.formula.items() if nu > 0)
         self.property.initialize()
 
+        for q, trial in self._trials.items():
+            self.fluid_amount_scale[q] = sum(feed[i] for i in trial.composition)
+            result = self._evaluate_trial(q)
+            if isinstance(result, str):
+                self._reset_trial(q)
+                if _absence(result):
+                    self._hold(q, result)
+                else:
+                    self._errors[q] = result
+            else:
+                self._set_trial(q, *result)
+
     def _release(self) -> None:
+        self._unselect()
+        for q in list(self._held):
+            self._unhold(q)
+        self._errors.clear()
+
+    def _unselect(self) -> None:
         if self._owned:
             for var in self._owned:
                 var.unfix()
             self._owned.clear()
             self.complementarity.activate()
+            for q in self._trials:
+                if q not in self._held:
+                    self.fluid_complementarity[q].activate()
 
     def _select(self) -> None:
-        self.complementarity.deactivate()
+        if self.config.solids:
+            self.complementarity.deactivate()
         for s, amount in self.solid_amount.items():
             present = p.value(self.scaled_amount[s]) > p.value(self.stability_gap[s])
-            var = self.saturation_index[s] if present else amount
+            self._owned.append(self.saturation_index[s] if present else amount)
+        for q in self._trials:
+            if q not in self._held:
+                self.fluid_complementarity[q].deactivate()
+                present = p.value(self.scaled_fluid_amount[q]) > p.value(self.phase_margin[q])
+                self._owned.append(self.phase_margin[q] if present else self.fluid_amount[q])
+        for var in self._owned:
             var.fix(0)
-            self._owned.append(var)
 
     def _state(self, s: str) -> SolidOnsetState:
         a, b = p.value(self.scaled_amount[s]), p.value(self.stability_gap[s])
-        branch = "present" if a > b else "absent"
-        if max(abs(a), abs(b)) <= SATURATION_THRESHOLD:
-            branch = "onset"
         row = self.property.output_constraints["saturation_index", s]
         return SolidOnsetState(
             self.name,
@@ -147,9 +352,129 @@ class SolidOnsetBlockData(ProcessBlockData):
             a,
             b,
             min(a, b),
-            branch,
+            _branch(a, b),
             abs(p.value(row.body - row.lower)),
         )
+
+    def _fluid_state(self, q: str, solved: bool) -> FluidOnsetState:
+        trial = self._trials[q]
+        amount = p.value(self.fluid_amount[q])
+        a = p.value(self.scaled_fluid_amount[q])
+        b = p.value(self.phase_margin[q])
+        fractions = {i: p.value(self.trial_fraction[q, i]) for i in trial.composition}
+        result: _TrialResult
+        if q in self._errors:
+            result = self._errors[q]
+        elif q in self._held:
+            result = self._held[q]
+        else:
+            result = self._evaluate_trial(q)
+            if isinstance(result, str):
+                self._errors[q] = result
+        if isinstance(result, str):
+            branch = "no_trial" if solved and q in self._held and q not in self._errors else "unresolved"
+            return FluidOnsetState(self.name, q, trial.kind, amount, None, a, None, branch, None, None, None)
+        margin, composition = result
+        return FluidOnsetState(
+            self.name, q, trial.kind, amount, b, a, min(a, b), _branch(a, b), fractions,
+            abs(b - margin), max(abs(fractions[i] - w) for i, w in composition.items()),
+        )
+
+
+def _check_coupling(model: Any, blocks: list[SolidOnsetBlockData]) -> None:
+    held = {id(v): (block, q) for block in blocks for q in block._held for v in block._fluid_variables(q)}
+    if not held:
+        return
+    for row in model.component_data_objects(p.Constraint, active=True):
+        for var in identify_variables(row.expr, include_fixed=True):
+            if id(var) in held:
+                block, q = held[id(var)]
+                if row.parent_component() is not block.balance:
+                    refusal = block._held[q]
+                    assert isinstance(refusal, str)
+                    block._errors[q] = refusal
+
+
+def _recheck_held(blocks: list[SolidOnsetBlockData], *, can_release: bool) -> bool:
+    release = []
+    for block in blocks:
+        for q in block._held:
+            result = block._evaluate_trial(q)
+            if isinstance(result, str):
+                if _absence(result):
+                    block._reset_trial(q)
+                    block._held[q] = result
+                else:
+                    block._errors[q] = result
+                continue
+            block._set_trial(q, *result)
+            block._held[q] = result
+            if result[0] < 0:
+                if can_release:
+                    release.append((block, q))
+                else:
+                    block._errors[q] = "Negative phase margin after the embedded release"
+    if any(block._errors for block in blocks):
+        for block, q in release:
+            block._errors[q] = "Favorable held trial could not be released after another trial failed"
+        return False
+    if not release:
+        return False
+    # Restart at the solved parent state, including all previously selected branches.
+    for block in blocks:
+        block._unselect()
+    for block, q in release:
+        block._unhold(q)
+    return True
+
+
+def _continue_onset(
+    model: Any, blocks: list[SolidOnsetBlockData], solver: Any, exact: bool,
+    history: list[tuple[float, str]],
+) -> bool:
+    fluids = any(block._trials for block in blocks)
+    free = [v for v in model.component_data_objects(p.Var, active=True) if not v.fixed] if fluids else []
+    restart_state = [v.value for v in free]
+    schedule = [10.0**-k for k in range(2, 19, 2)]
+    if exact:
+        schedule.append(0.0)
+    for tau in schedule:
+        for block in blocks:
+            block.tau.set_value(tau)
+            if tau == 0:
+                block._select()
+        try:
+            result = solver.solve(model)
+        except PyNumeroEvaluationError:
+            if not fluids:
+                raise
+            refusals = []
+            for block in blocks:
+                for q in block._trials:
+                    if q not in block._held:
+                        trial = block._evaluate_trial(q)
+                        if isinstance(trial, str):
+                            refusals.append((block, q, trial))
+            if not refusals:
+                raise
+            if tau == schedule[-1]:
+                for block, q, message in refusals:
+                    block._errors[q] = message
+            history.append((tau, "evaluationError"))
+            converged = False
+        else:
+            history.append((tau, str(result.solver.termination_condition)))
+            converged = p.check_optimal_termination(result)
+        if converged:
+            restart_state = [v.value for v in free]
+        elif not fluids:
+            break
+        else:
+            for block in blocks:
+                block._unselect()
+            for var, value in zip(free, restart_state, strict=True):
+                var.set_value(value, skip_validation=True)
+    return bool(converged)
 
 
 def solve_onset(
@@ -168,20 +493,32 @@ def solve_onset(
     if method not in ("fischer_burmeister", "exact"):
         raise ValueError(f"Unknown onset method {method!r}")
     for block in blocks:
-        for column in (block.solid_amount, block.saturation_index):
+        columns = [block.solid_amount, block.saturation_index]
+        if block._trials:
+            columns.extend((block.fluid_amount, block.phase_margin, block.trial_fraction))
+        for column in columns:
             for var in column.values():
                 if var.fixed:
                     raise ValueError(
                         f"Complementarity owns {var.name}. Use a separate equality constraint "
-                        "such as solid_amount[s] == target with solid_amount free."
+                        "and leave the candidate variables free."
                     )
     if any(True for _ in model.component_data_objects(p.Objective, active=True)):
         raise ValueError("Onset does not support an active objective")
     dof = degrees_of_freedom(model)
-    if dof != 0:
+    fluids = any(block._trials for block in blocks)
+    if not fluids and dof != 0:
         raise ValueError(f"Onset requires DOF = 0, got {dof}")
+    exact = method == "exact"
+    history: list[tuple[float, str]] = []
     for block in blocks:
         block.initialize()
+    if fluids:
+        _check_coupling(model, blocks)
+        if any(block._errors for block in blocks):
+            return _result(blocks, exact, history, False)
+        if dof != 0:
+            raise ValueError(f"Onset requires DOF = 0, got {dof}")
 
     # The continuation and final acceptance budgets require these tolerances.
     options = dict(solver_options or {})
@@ -194,22 +531,20 @@ def solve_onset(
         constr_viol_tol=1e-12,
         solver_options=options,
     )
-    history = []
-    exact = method == "exact"
-    schedule = [10.0**-k for k in range(2, 19, 2)]
-    if exact:
-        schedule.append(0.0)
-    for tau in schedule:
-        for block in blocks:
-            block.tau.set_value(tau)
-            if tau == 0:
-                block._select()
-        result = solver.solve(model)
-        history.append((tau, str(result.solver.termination_condition)))
-        converged = p.check_optimal_termination(result)
-        if not converged:
-            break
+    solved = _continue_onset(model, blocks, solver, exact, history)
+    if solved and _recheck_held(blocks, can_release=True):
+        solved = _continue_onset(model, blocks, solver, exact, history)
+        if solved:
+            _recheck_held(blocks, can_release=False)
+    return _result(blocks, exact, history, solved)
 
+
+def _result(
+    blocks: list[SolidOnsetBlockData], exact: bool, history: list[tuple[float, str]], solved: bool
+) -> OnsetResult:
+    converged = solved
+    messages = []
+    fluids = []
     states = []
     regular = True
     balance_residual = 0.0
@@ -228,4 +563,33 @@ def solve_onset(
             regular &= state.branch != "onset"
             if not exact:
                 regular &= abs(state.bias) <= AMOUNT_RTOL * max(abs(a), abs(b))
-    return OnsetResult(bool(converged), bool(regular), tuple(states), balance_residual, tuple(history))
+        for q in block._trials:
+            fluid = block._fluid_state(q, solved)
+            fluids.append(fluid)
+            if fluid.branch in ("no_trial", "unresolved"):
+                message = block._errors.get(q) or block._held.get(q)
+                if message:
+                    messages.append(f"{block.name}.{q}: {message}")
+                converged &= fluid.branch == "no_trial"
+                continue
+            assert fluid.margin is not None and fluid.bias is not None
+            assert fluid.margin_residual is not None and fluid.fraction_residual is not None
+            a, b = fluid.scaled_amount, fluid.margin
+            converged &= max(abs(fluid.bias), a * b) <= SATURATION_THRESHOLD
+            converged &= fluid.margin_residual <= SATURATION_THRESHOLD
+            converged &= fluid.fraction_residual <= SATURATION_THRESHOLD
+            if fluid.branch == "absent":
+                converged &= abs(fluid.amount) <= budget
+            regular &= fluid.branch != "onset"
+            if not exact:
+                regular &= abs(fluid.bias) <= AMOUNT_RTOL * max(abs(a), abs(b))
+    if fluids and not converged:
+        regular = False
+        if not solved and history:
+            messages.append(history[-1][1])
+        elif not any(block._errors for block in blocks):
+            messages.append("Onset residual or complementarity check failed")
+    return OnsetResult(
+        bool(converged), bool(regular), tuple(states), balance_residual, tuple(history),
+        tuple(fluids), "; ".join(messages),
+    )

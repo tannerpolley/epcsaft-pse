@@ -58,3 +58,33 @@ def test_permittivity_marker(monkeypatch: pytest.MonkeyPatch, rows: Any) -> None
     for _ in range(2):
         assert caps.supports_bulk_relative_permittivity() is ("bulk_relative_permittivity" in (rows or {}))
     assert len(calls) == 1
+
+
+def test_phase_margin_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = object()
+    monkeypatch.setattr(caps.eos, "phase_margin_asl_record", marker, raising=False)
+    assert caps.phase_margin_serializer() is marker
+    monkeypatch.delattr(caps.eos, "phase_margin_asl_record")
+    assert caps.phase_margin_serializer() is None
+
+
+def test_phase_margin_exports() -> None:
+    serializer = caps.phase_margin_serializer()
+    if serializer is None:
+        assert not hasattr(caps.eos, "phase_margin_asl_record")
+        return
+    assert serializer is vars(caps.eos)["phase_margin_asl_record"]
+    model = caps._held(caps.NACL)
+    record = serializer(model, parent="liquid", trial="vapor", composition={caps.WATER: 1.0})
+    args = [298.15, 1e5, 55.5, 1.0, 1.0, *model.active_parameter_values, record, "0"]
+    exact = caps.PropertyExternalFunction(library=str(caps.asl_library()), function="epcsaft_phase_margin")
+    first = caps.PropertyExternalFunction(
+        library=str(caps.asl_library()), function="epcsaft_phase_margin_first_order"
+    )
+    margin, gradient, hessian = exact.evaluate_fgh(args, fgh=2)
+    value, slope, _ = first.evaluate_fgh(args, fgh=1)
+    # Water vapor over dilute brine is unfavorable at 1 bar. Both exports must
+    # carry pressure sensitivity and agree on the same stationary trial.
+    assert margin > 0 and gradient[1] > 0 and hessian[2] < 0
+    assert value == pytest.approx(margin)
+    assert slope[:5] == pytest.approx(gradient[:5])

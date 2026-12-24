@@ -820,7 +820,7 @@ minerals without a positive `V0`, and `database_file` for custom database
 provenance. Inspect `network.provenance` for source parameters, versions,
 reference conditions and conversion details.
 
-## Solid onset in square flowsheets
+## Solid and fluid onset in square flowsheets
 
 Use `SolidOnsetBlock` for declared pure solids in one liquid. Supply a positive,
 charge-balanced feed in mol for every species. The example uses a mixed chloride
@@ -851,9 +851,46 @@ releases those fixes. Check `result.converged` before using `result.solids`.
 When `result.regular` is false, local sensitivities can reflect the smoothed
 transition or a branch change. The stability gap is −ln(IAP/K).
 
-This module leaves fixed-branch contactors unchanged. It excludes optimization
-and liquid-split stability. Fluid onset requires the native P12 ASL phase-margin
-export tracked in [Engine #476](https://github.com/tannerpolley/epcsaft/issues/476).
+### Neutral fluid trials
+
+With the native [P12 phase-margin export](https://github.com/tannerpolley/epcsaft/issues/726),
+the same block accepts fluid candidates alone or alongside solids. The released
+Engine 0.2.2 supports solid onset and raises `NotImplementedError` for any
+nonempty `fluid_phases`. Fixed-branch contactors are unchanged. Onset solves
+require a square model with no active objective.
+
+For example, to test water vapor over the mixed brine above, add this argument
+to the block after importing `FluidOnsetPhase` from `epcsaft_pse`.
+
+```python
+fluid_phases=(FluidOnsetPhase("steam", "vapor", {WATER: 1.0}),),
+```
+
+The parent `phase="liquid"` supports bubble and second-liquid trials. For dew
+onset use `phase="vapor"` with a liquid trial and no ions or solids. Supply at
+least one candidate, with unique names and at most one fluid per kind. A
+trial's `composition` gives positive starting weights for a stationary search.
+Ions are excluded from fluid trials. Include every neutral species or name excluded
+neutrals in `omit`, for example `omit=("carbon-dioxide",)` for a water-only
+trial in a mixture containing dissolved carbon dioxide. This tests onset of a
+phase without those species.
+
+Leave `fluid_amount` (mol), `phase_margin` and `trial_fraction` free. If the
+phase rule leaves amounts undetermined at fixed temperature and pressure,
+free one state variable and specify an amount with a separate equality such
+as `m.crystal.fluid_amount["steam"] == target`. The solver does not diagnose
+a phase-rule violation from nonconvergence.
+
+Read each `FluidOnsetState` in `result.fluids` for its branch, amount, margin,
+composition and row residuals. At a regular solution the candidate is present
+at zero margin or absent at nonnegative margin, up to smoothing and numerical
+tolerance. At onset, sensitivities can change branch. A `no_trial` result means
+only that the declared start found no separate stationary trial. Its amount
+is zero and its margin and composition are undefined. Neither `converged` nor
+`regular` certifies that candidate or global stability. Check `result.message`
+for the candidate and native status. An unresolved trial fails the solve.
+`result.history` includes unsuccessful continuation attempts and any second
+pass needed when a held trial becomes favorable in the solved flowsheet.
 
 ## Coupled cyipopt solves
 
