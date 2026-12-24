@@ -369,7 +369,7 @@ def observe_refusals(m: Any, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str,
     (8, 1e5, True, False, False),
     (5, 2500, False, True, False),
     (8, 2300, True, True, False),
-    (8, 2300, True, True, True),
+    (5, 2300, True, True, True),
 ])
 def test_salt_flash(
     na: float, pressure: float, halite: bool, vapor: bool, release: bool, monkeypatch: pytest.MonkeyPatch
@@ -502,7 +502,7 @@ def test_held_coupling() -> None:
     m.z.unfix()
     m.target = p.Constraint(expr=m.b.fluid_amount["aqueous"] == 0.1)
     result = solve_onset(m)
-    assert not result.converged and result.fluids[0].branch == "unresolved"
+    assert not result.converged and not result.history and result.fluids[0].branch == "unresolved"
     assert "returned_to_parent" in result.message
 
 
