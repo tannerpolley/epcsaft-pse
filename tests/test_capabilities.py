@@ -1,12 +1,29 @@
 """Check native feature boundaries independently of the ionic reference serializer."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from epcsaft import Parameters
 from epcsaft import equilibrium as eq
 
 from epcsaft_pse import _capabilities as caps
+
+
+def test_probes_without_packets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def reject_packets(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("capability probes must not load packets")
+
+    monkeypatch.setenv("EPCSAFT_PACKETS_DIR", str(tmp_path))
+    monkeypatch.delenv("EPCSAFT_SOURCE_DIR", raising=False)
+    monkeypatch.setattr(Parameters, "from_packets", reject_packets)
+    caps._zero_weight_properties.cache_clear()
+    caps._zero_feed_trace.cache_clear()
+    caps._bulk_relative_permittivity.cache_clear()
+    assert isinstance(caps.supports_zero_weight_properties(), bool)
+    assert isinstance(caps.supports_zero_feed_trace(), bool)
+    assert isinstance(caps.supports_bulk_relative_permittivity(), bool)
 
 
 def test_trace_probe_observes_conserved_insertion_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -74,7 +91,7 @@ def test_phase_margin_exports() -> None:
         assert not hasattr(caps.eos, "phase_margin_asl_record")
         return
     assert serializer is vars(caps.eos)["phase_margin_asl_record"]
-    model = caps._held(caps.NACL)
+    model = caps._probe_mixture(caps.NACL)
     record = serializer(model, parent="liquid", trial="vapor", composition={caps.WATER: 1.0})
     args = [298.15, 1e5, 55.5, 1.0, 1.0, *model.active_parameter_values, record, "0"]
     exact = caps.PropertyExternalFunction(library=str(caps.asl_library()), function="epcsaft_phase_margin")
